@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import tempfile
 import time
+from importlib.metadata import version
 from pathlib import Path
 
 import anndata as ad
@@ -49,7 +50,7 @@ def main() -> None:
 
     csr = make_csr(rows, cols, per_row)
     density = 100.0 * csr.nnz / (rows * cols)
-    print(f"anndata {ad.__version__}, numpy {np.__version__}")
+    print(f"anndata {version('anndata')}, numpy {np.__version__}")
     print(f"\n=== {rows}x{cols}, nnz={csr.nnz}, density={density:.2f}% ===")
 
     run_case("gzip-5", "gzip", csr)

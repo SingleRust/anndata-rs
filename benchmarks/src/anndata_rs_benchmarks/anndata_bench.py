@@ -10,6 +10,7 @@ compared against the part that actually corresponds to them.
 from __future__ import annotations
 
 import time
+from importlib.metadata import version
 
 import anndata as ad
 import numpy as np
@@ -60,7 +61,7 @@ def run_case(label: str, rows: int, cols: int, per_row: int, repeats: int) -> No
 
 def main() -> None:
     repeats = bench_param("ANNDATA_BENCH_REPEATS", 10)
-    print(f"anndata {ad.__version__}, numpy {np.__version__}")
+    print(f"anndata {version('anndata')}, numpy {np.__version__}")
     run_case("small", 5_000, 2_000, 100, repeats)
     run_case("medium", 20_000, 10_000, 500, repeats)
 

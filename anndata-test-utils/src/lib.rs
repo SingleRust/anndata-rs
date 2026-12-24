@@ -420,6 +420,32 @@ pub fn test_corrupt_sparse_full_read<B: Backend>() {
     });
 }
 
+/// Unsorted indices are not an error when reading as `ArrayData`: the matrix
+/// loads as non-canonical, with every entry kept in its on-disk order.
+pub fn test_unsorted_csr_loads_as_noncanonical<B: Backend>() {
+    let fixture = SparseFixture {
+        encoding_type: "csr_matrix",
+        shape: vec![3, 4],
+        indptr: vec![0, 3, 3, 5],
+        indices: vec![2, 0, 3, 1, 1],
+        data: vec![10, 20, 30, 40, 50],
+    };
+    with_tmp_dir(|dir| {
+        let path = dir.join("unsorted");
+        write_sparse_x::<B>(&path, &fixture);
+
+        let adata = AnnData::<B>::open(B::open(&path).unwrap()).unwrap();
+        let x = adata.x().get::<ArrayData>().unwrap().unwrap();
+        assert!(matches!(x, ArrayData::CsrNonCanonical(_)));
+
+        let x: CsrNonCanonical<i64> = x.try_into().unwrap();
+        assert_eq!((x.nrows(), x.ncols()), (3, 4));
+        assert_eq!(x.row_offsets(), &[0, 3, 3, 5]);
+        assert_eq!(x.col_indices(), &[2, 0, 3, 1, 1]);
+        assert_eq!(x.values(), &[10, 20, 30, 40, 50]);
+    });
+}
+
 pub fn test_sparse_extraction_select<B: Backend>() {
     with_tmp_dir(|dir| {
         let adata = AnnData::<B>::new(dir.join("sparse_select")).unwrap();

@@ -2,7 +2,7 @@
 name = "anndata-hdf5"
 version = "0.6.0"
 edition = "2021"
-rust-version = "1.65"
+rust-version = "1.88"
 authors = ["Kai Zhang <kai@kzhang.org>"]
 description = "HDF5 backend for the anndata package"
 license = "MIT"
@@ -16,9 +16,12 @@ anyhow = "1.0"
 itertools = "0.14"
 hdf5 = { package = "hdf5-metno", version = "0.12.3", features = ["blosc", "blosc-zstd"] }
 blosc-src = { version = "0.3.0", features = ["zstd"] }
+bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 hdf5-sys = { package = "hdf5-metno-sys", version = "0.11", features = ["static", "zlib", "threadsafe"] }
+libdeflater = "1.25"
 libz-sys = { version = "1", features = ["libc"], default-features = false }
 ndarray = "0.17"
+rayon = "1.11"
 
 [dev-dependencies]
 tempfile = "3.2"

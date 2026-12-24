@@ -290,6 +290,24 @@ impl_csmati_to_arraydata!(String; i16, i32, i64, u16, u32, u64);
 
 impl_arraydata_traits!(i8, i16, i32, i64, u8, u16, u32, u64, f32, f64, bool, String);
 
+fn read_csr_with_types<B: Backend>(
+    container: &DataContainer<B>,
+    value_dtype: ScalarType,
+    index_dtype: ScalarType,
+) -> Result<ArrayData> {
+    macro_rules! index_fun {
+        ($index_type:ident, $index_variant:ident) => {{
+            macro_rules! value_fun {
+                ($value_type:ident, $value_variant:ident) => {
+                    sparse::read_csr_any::<B, $value_type, $index_type>(container)
+                };
+            }
+            crate::macros::dyn_match_new!(value_dtype, ScalarType, value_fun)
+        }};
+    }
+    crate::macros::dyn_index_match!(index_dtype, ScalarType, index_fun)
+}
+
 impl Readable for ArrayData {
     fn read<B: Backend>(container: &DataContainer<B>) -> Result<Self> {
         match container.encoding_type()? {
@@ -297,10 +315,10 @@ impl Readable for ArrayData {
                 DynArray::read(container).map(ArrayData::Array)
             }
             DataType::CsrMatrix(value_dtype, index_dtype) => {
-                match DynIndSparseMatrix::read_with_types(container, value_dtype, index_dtype) {
-                    Ok(data) => Ok(ArrayData::CsrMatrix(data)),
-                    Err(_) => DynCsrNonCanonical::read(container).map(ArrayData::CsrNonCanonical),
-                }
+                // The fallback covers index types `CsMatI` does not support.
+                read_csr_with_types(container, value_dtype, index_dtype).or_else(|_| {
+                    DynCsrNonCanonical::read(container).map(ArrayData::CsrNonCanonical)
+                })
             }
             DataType::CscMatrix(value_dtype, index_dtype) => {
                 DynIndSparseMatrix::read_with_types(container, value_dtype, index_dtype)

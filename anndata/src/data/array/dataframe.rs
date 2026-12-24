@@ -254,8 +254,8 @@ impl DataFrameIndex {
             .map_or("list", |x| x.as_str())
         {
             "list" => {
-                let data = dataset.read_array()?;
-                let mut index: DataFrameIndex = data.to_vec().into();
+                let data: Array1<String> = dataset.read_array()?;
+                let mut index: DataFrameIndex = data.into_iter().collect();
                 index.index_name = index_name;
                 Ok(index)
             }

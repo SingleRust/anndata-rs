@@ -1,3 +1,6 @@
+#[cfg(unix)]
+mod direct;
+
 use anndata::{
     backend::*,
     data::{DynArray, DynCowArray, DynScalar, SelectInfoBounds, SelectInfoElem, Shape},
@@ -227,6 +230,27 @@ fn create_scalar_data<D: BackendData>(group: &Group, name: &str, data: &D) -> Re
     .map(H5Dataset)
 }
 
+/// Read a whole numeric dataset, in parallel where possible.
+fn read_numeric<T: H5Type + bytemuck::Pod, D: Dimension>(
+    dataset: &Dataset,
+) -> hdf5::Result<Array<T, D>> {
+    #[cfg(unix)]
+    if let Some(arr) = direct::read(dataset) {
+        return hdf5::Result::Ok(arr);
+    }
+    dataset.read::<T, D>()
+}
+
+/// Read a whole string dataset, bypassing `H5Dread` where possible.
+fn read_strings<D: Dimension>(dataset: &Dataset) -> hdf5::Result<Array<String, D>> {
+    #[cfg(unix)]
+    if let Some(arr) = direct::read_strings(dataset) {
+        return hdf5::Result::Ok(arr);
+    }
+    let arr = dataset.read::<VarLenUnicode, D>()?;
+    hdf5::Result::Ok(arr.map(|s| s.as_str().to_owned()))
+}
+
 impl DatasetOp<H5> for H5Dataset {
     fn dtype(&self) -> Result<ScalarType> {
         let ty = match hdf5::Container::dtype(self)?.to_descriptor()? {
@@ -283,7 +307,7 @@ impl DatasetOp<H5> for H5Dataset {
     {
         macro_rules! read_typed {
             ($ty:ty) => {{
-                let arr: DynArray = self.deref().read::<$ty, D>()?.into_dyn().into();
+                let arr: DynArray = read_numeric::<$ty, D>(self)?.into_dyn().into();
                 T::from_dyn_arr(arr)?
                     .into_dimensionality::<D>()
                     .map_err(Into::into)
@@ -301,16 +325,14 @@ impl DatasetOp<H5> for H5Dataset {
             ScalarType::U64 => read_typed!(u64),
             ScalarType::F32 => read_typed!(f32),
             ScalarType::F64 => read_typed!(f64),
-            ScalarType::Bool => read_typed!(bool),
+            ScalarType::Bool => {
+                let arr: DynArray = self.deref().read::<bool, D>()?.into_dyn().into();
+                T::from_dyn_arr(arr)?
+                    .into_dimensionality::<D>()
+                    .map_err(Into::into)
+            }
             ScalarType::String => {
-                let arr = self.deref().read::<VarLenUnicode, D>()?;
-                let shape = arr.raw_dim();
-                let vec = arr.into_raw_vec_and_offset().0;
-                let strings: Vec<String> = vec.into_iter().map(|s| s.to_string()).collect();
-                let arr: DynArray = Array::from_shape_vec(shape, strings)
-                    .unwrap()
-                    .into_dyn()
-                    .into();
+                let arr: DynArray = read_strings::<D>(self)?.into_dyn().into();
                 T::from_dyn_arr(arr)?
                     .into_dimensionality::<D>()
                     .map_err(Into::into)
@@ -320,24 +342,18 @@ impl DatasetOp<H5> for H5Dataset {
 
     fn read_dyn_array(&self) -> Result<DynArray> {
         match self.dtype()? {
-            ScalarType::I8 => Ok(self.deref().read::<i8, IxDyn>()?.into()),
-            ScalarType::I16 => Ok(self.deref().read::<i16, IxDyn>()?.into()),
-            ScalarType::I32 => Ok(self.deref().read::<i32, IxDyn>()?.into()),
-            ScalarType::I64 => Ok(self.deref().read::<i64, IxDyn>()?.into()),
-            ScalarType::U8 => Ok(self.deref().read::<u8, IxDyn>()?.into()),
-            ScalarType::U16 => Ok(self.deref().read::<u16, IxDyn>()?.into()),
-            ScalarType::U32 => Ok(self.deref().read::<u32, IxDyn>()?.into()),
-            ScalarType::U64 => Ok(self.deref().read::<u64, IxDyn>()?.into()),
-            ScalarType::F32 => Ok(self.deref().read::<f32, IxDyn>()?.into()),
-            ScalarType::F64 => Ok(self.deref().read::<f64, IxDyn>()?.into()),
+            ScalarType::I8 => Ok(read_numeric::<i8, IxDyn>(self)?.into()),
+            ScalarType::I16 => Ok(read_numeric::<i16, IxDyn>(self)?.into()),
+            ScalarType::I32 => Ok(read_numeric::<i32, IxDyn>(self)?.into()),
+            ScalarType::I64 => Ok(read_numeric::<i64, IxDyn>(self)?.into()),
+            ScalarType::U8 => Ok(read_numeric::<u8, IxDyn>(self)?.into()),
+            ScalarType::U16 => Ok(read_numeric::<u16, IxDyn>(self)?.into()),
+            ScalarType::U32 => Ok(read_numeric::<u32, IxDyn>(self)?.into()),
+            ScalarType::U64 => Ok(read_numeric::<u64, IxDyn>(self)?.into()),
+            ScalarType::F32 => Ok(read_numeric::<f32, IxDyn>(self)?.into()),
+            ScalarType::F64 => Ok(read_numeric::<f64, IxDyn>(self)?.into()),
             ScalarType::Bool => Ok(self.deref().read::<bool, IxDyn>()?.into()),
-            ScalarType::String => {
-                let arr = self.deref().read::<VarLenUnicode, IxDyn>()?;
-                let shape = arr.raw_dim();
-                let vec = arr.into_raw_vec_and_offset().0;
-                let strings: Vec<String> = vec.into_iter().map(|s| s.to_string()).collect();
-                Ok(Array::from_shape_vec(shape, strings).unwrap().into())
-            }
+            ScalarType::String => Ok(read_strings::<IxDyn>(self)?.into()),
         }
     }
 
@@ -389,7 +405,7 @@ impl DatasetOp<H5> for H5Dataset {
                 };
                 let shape_d = arr.raw_dim();
                 let vec = arr.into_raw_vec_and_offset().0;
-                let strings: Vec<String> = vec.into_iter().map(|s| s.to_string()).collect();
+                let strings: Vec<String> = vec.iter().map(|s| s.as_str().to_owned()).collect();
                 let arr: DynArray = Array::from_shape_vec(shape_d, strings)
                     .unwrap()
                     .into_dyn()
@@ -659,7 +675,7 @@ fn read_array_attr(loc: &Location, name: &str) -> Result<Value> {
             let arr = attr.read::<VarLenUnicode, IxDyn>()?;
             let shape = arr.raw_dim();
             let vec = arr.into_raw_vec_and_offset().0;
-            let strings: Vec<String> = vec.into_iter().map(|s| s.to_string()).collect();
+            let strings: Vec<String> = vec.iter().map(|s| s.as_str().to_owned()).collect();
             let arr_string = Array::from_shape_vec(shape, strings).unwrap();
             ndarray_to_json(&arr_string)
         }

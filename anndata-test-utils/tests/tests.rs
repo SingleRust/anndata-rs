@@ -60,6 +60,12 @@ fn test_anndataset_mixed_layouts() {
 }
 
 #[test]
+fn test_unsorted_csr_loads_as_noncanonical() {
+    utils::test_unsorted_csr_loads_as_noncanonical::<H5>();
+    utils::test_unsorted_csr_loads_as_noncanonical::<Zarr>();
+}
+
+#[test]
 fn test_sparse_extraction_select() {
     utils::test_sparse_extraction_select::<H5>();
     utils::test_sparse_extraction_select::<Zarr>();

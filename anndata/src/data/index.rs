@@ -8,6 +8,7 @@ use std::borrow::Borrow;
 use std::cmp::Eq;
 use std::hash::Hash;
 use std::ops::Deref;
+use std::sync::OnceLock;
 use std::{collections::HashMap, ops::Range};
 
 use super::SelectInfoElemBounds;
@@ -43,7 +44,7 @@ impl Index {
     pub fn contain_duplicates(&self) -> bool {
         match self {
             Index::Intervals(_) => false,
-            Index::List(list) => list.items.len() != list.index_map.len(),
+            Index::List(list) => list.items.len() != list.index_map().len(),
             Index::Range(_) => false,
         }
     }
@@ -152,12 +153,10 @@ impl From<Range<usize>> for Index {
 
 impl FromIterator<String> for Index {
     fn from_iter<T: IntoIterator<Item = String>>(iter: T) -> Self {
-        let (items, index_map): (Vec<_>, HashMap<_, _>) = iter
-            .into_iter()
-            .enumerate()
-            .map(|(i, x)| (x.clone(), (x, i)))
-            .unzip();
-        Self::List(List { items, index_map })
+        Self::List(List {
+            items: iter.into_iter().collect(),
+            index_map: OnceLock::new(),
+        })
     }
 }
 
@@ -294,7 +293,8 @@ impl Iterator for Interval {
 #[derive(Clone, Debug)]
 pub struct List<K> {
     pub items: Vec<K>,
-    index_map: HashMap<K, usize>,
+    /// Built on the first lookup, as most indices are never searched.
+    index_map: OnceLock<HashMap<K, usize>>,
 }
 
 impl std::cmp::PartialEq for List<String> {
@@ -303,11 +303,11 @@ impl std::cmp::PartialEq for List<String> {
     }
 }
 
-impl<K: Hash + Eq> List<K> {
+impl<K: Hash + Eq + Clone> List<K> {
     pub fn empty() -> Self {
         Self {
             items: vec![],
-            index_map: HashMap::new(),
+            index_map: OnceLock::new(),
         }
     }
 
@@ -316,7 +316,12 @@ impl<K: Hash + Eq> List<K> {
         K: Borrow<Q>,
         Q: ?Sized + Hash + Eq,
     {
-        self.index_map.get(item).cloned()
+        self.index_map().get(item).cloned()
+    }
+
+    fn index_map(&self) -> &HashMap<K, usize> {
+        self.index_map
+            .get_or_init(|| self.items.iter().cloned().zip(0..).collect())
     }
 }
 

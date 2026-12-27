@@ -198,7 +198,7 @@ impl<B: Backend> AnnDataSet<B> {
             .iter()
             .map(|x| {
                 let mut filename = x.filename();
-                if use_absolute_path {
+                if use_absolute_path && !is_url(&filename) {
                     filename = std::fs::canonicalize(filename)?;
                 }
                 anyhow::Ok(filename.display().to_string())
@@ -267,7 +267,7 @@ impl<B: Backend> AnnDataSet<B> {
         let files: Vec<_> = adata_files
             .into_iter()
             .map(|(_, path)| {
-                if path.is_absolute() {
+                if path.is_absolute() || is_url(&path) {
                     B::open(path)
                 } else {
                     B::open(file_path.parent().unwrap_or(Path::new("./")).join(path))
@@ -385,6 +385,10 @@ fn update_anndata_location_dir<B: Backend, P: AsRef<Path>>(
             .transpose()
             .map_err(Into::into)
     })
+}
+
+fn is_url(path: &Path) -> bool {
+    path.to_str().is_some_and(|x| x.contains("://"))
 }
 
 /// Apply `relocate` to each (key, path) stored in `uns["AnnDataSet"]`, and save the result if anything changed.

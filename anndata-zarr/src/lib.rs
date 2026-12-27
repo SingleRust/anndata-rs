@@ -32,7 +32,7 @@ use zarrs::{
         ArrayShardedReadableExt, ArraySubset, Element, FillValue, codec::ShardingCodecBuilder,
         data_type,
     },
-    storage::StorePrefix,
+    storage::{StoreKey, StorePrefix},
 };
 use zarrs_object_store::AsyncObjectStore;
 use zarrs_storage::storage_adapter::async_to_sync::{
@@ -40,6 +40,9 @@ use zarrs_storage::storage_adapter::async_to_sync::{
 };
 
 /// The Zarr backend.
+///
+/// - Paths: local, `s3://`, `https://`.
+/// - S3 and Azure settings: `AWS_*` and `AZURE_*` environment variables.
 pub struct Zarr;
 
 #[derive(Clone)]
@@ -78,7 +81,8 @@ impl Backend for Zarr {
     type Dataset = ZarrDataset;
 
     fn new<P: AsRef<Path>>(path: P) -> Result<Self::Store> {
-        if !is_remote(path.as_ref()) && path.as_ref().try_exists()? {
+        let remote = is_remote(path.as_ref());
+        if !remote && path.as_ref().try_exists()? {
             let metadata = std::fs::metadata(&path)?;
             if metadata.is_file() {
                 std::fs::remove_file(&path)?;
@@ -88,6 +92,9 @@ impl Backend for Zarr {
         }
 
         let store = ZarrStore::open(path)?;
+        if remote {
+            clear_remote(&store)?;
+        }
         zarrs::group::GroupBuilder::new()
             .build(store.inner.clone(), "/")?
             .store_metadata()?;
@@ -127,13 +134,33 @@ fn is_remote(path: &Path) -> bool {
     })
 }
 
+/// `AWS_*` and `AZURE_*` variables: credentials, region, endpoint.
+fn remote_options() -> impl Iterator<Item = (String, String)> {
+    std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .filter(|(k, _)| k.starts_with("AWS_") || k.starts_with("AZURE_"))
+}
+
+/// Delete an old store, but no other objects: the path can be a whole bucket.
+fn clear_remote(store: &ZarrStore) -> Result<()> {
+    for name in store.list()? {
+        if store.exists(&name)? {
+            store.delete(&name)?;
+        }
+    }
+    for name in [".zgroup", ".zattrs", ".zmetadata"] {
+        store.erase(&StoreKey::new(name)?)?;
+    }
+    Ok(())
+}
+
 impl ZarrStore {
     /// Open a local directory or a remote (`s3://`, `http(s)://`) store.
     fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
         let inner: Arc<dyn ReadableWritableListableStorageTraits> = if is_remote(path) {
             let url = Url::parse(path.to_str().context("Invalid path")?)?;
-            let (store, prefix) = object_store::parse_url(&url)?;
+            let (store, prefix) = object_store::parse_url_opts(&url, remote_options())?;
             let rooted_store: Arc<dyn ObjectStore> =
                 Arc::new(object_store::prefix::PrefixStore::new(store, prefix));
             let async_store = Arc::new(AsyncObjectStore::new(rooted_store));

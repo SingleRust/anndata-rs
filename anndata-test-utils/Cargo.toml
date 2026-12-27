@@ -20,6 +20,7 @@ polars = { version = "0.55.2", features = ["lazy", "ndarray", "dtype-full"] }
 anndata-hdf5 = { version = "0.7.2", path = "../anndata-hdf5" }
 anndata-zarr = { version = "0.4.2", path = "../anndata-zarr" }
 rayon = "1.10"
+zarrs_storage = "0.4.3"
 
 [lints]
 workspace = true

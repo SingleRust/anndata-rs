@@ -20,7 +20,8 @@
 //! let adata = AnnData::<H5>::open(H5::open("data.h5ad")?)?;
 //! println!("Rows: {}, Cols: {}", adata.n_obs()?, adata.n_vars()?);
 //!
-//! // Zarr stores can be local paths or `s3://` / `http(s)://` URIs.
+//! // Zarr stores can be local paths or `s3://` / `https://` URIs.
+//! // S3 settings: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_ENDPOINT_URL`.
 //! let local = AnnData::<Zarr>::open(Zarr::open("data.zarr")?)?;
 //! let remote = AnnData::<Zarr>::open(Zarr::open("s3://bucket/data.zarr")?)?;
 //! # Ok(())

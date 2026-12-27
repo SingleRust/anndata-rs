@@ -287,7 +287,7 @@ impl<N, I: sprs::SpIndex> CsrNonCanonical<N, I> {
     }
 
     /// The caller ensures what [`validated`](Self::validated) checks.
-    fn new_unchecked(
+    pub(super) fn new_unchecked(
         num_rows: usize,
         num_cols: usize,
         offsets: Vec<u64>,
@@ -424,20 +424,22 @@ impl<N: BackendData, I: sprs::SpIndex + BackendData + num::FromPrimitive + num::
     fn read<B: Backend>(container: &DataContainer<B>) -> Result<Self> {
         let group = container.as_group()?;
         let shape: Vec<u64> = group.get_attr("shape")?;
-        let (data, (indptr, indices)) = rayon::join(
-            || {
-                group
-                    .open_dataset("data")?
-                    .read_array_cast::<N, Ix1>()
-                    .map(|x| x.into_raw_vec_and_offset().0)
-            },
-            || {
-                rayon::join(
-                    || read_indices::<B, _, u64>(&group.open_dataset("indptr")?),
-                    || read_indices::<B, _, I>(&group.open_dataset("indices")?),
-                )
-            },
-        );
+        let (data, (indptr, indices)) = run_isolated(|| {
+            rayon::join(
+                || {
+                    group
+                        .open_dataset("data")?
+                        .read_array_cast::<N, Ix1>()
+                        .map(|x| x.into_raw_vec_and_offset().0)
+                },
+                || {
+                    rayon::join(
+                        || read_indices::<B, _, u64>(&group.open_dataset("indptr")?),
+                        || read_indices::<B, _, I>(&group.open_dataset("indices")?),
+                    )
+                },
+            )
+        });
 
         Self::from_csr_data(
             to_usize(shape[0]),
@@ -485,15 +487,17 @@ impl<N: BackendData, I: sprs::SpIndex + BackendData + num::FromPrimitive + num::
             )?;
             let (&lo, &hi) = indptr.first().zip(indptr.last()).context("empty indptr")?;
             let slice = SelectInfoElem::from(to_usize(lo)..to_usize(hi));
-            let (data, indices) = rayon::join(
-                || {
-                    group
-                        .open_dataset("data")?
-                        .read_array_slice_cast::<N, Ix1, _>(&[&slice])
-                        .map(|x| x.into_raw_vec_and_offset().0)
-                },
-                || read_indices_slice::<B, _, I, _>(&group.open_dataset("indices")?, &[&slice]),
-            );
+            let (data, indices) = run_isolated(|| {
+                rayon::join(
+                    || {
+                        group
+                            .open_dataset("data")?
+                            .read_array_slice_cast::<N, Ix1, _>(&[&slice])
+                            .map(|x| x.into_raw_vec_and_offset().0)
+                    },
+                    || read_indices_slice::<B, _, I, _>(&group.open_dataset("indices")?, &[&slice]),
+                )
+            });
             for x in &mut indptr {
                 *x -= lo;
             }

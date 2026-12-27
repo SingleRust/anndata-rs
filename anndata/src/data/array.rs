@@ -191,20 +191,54 @@ where
 
 impl_arraydata_traits!(i8, i16, i32, i64, u8, u16, u32, u64, f32, f64, bool, String);
 
+/// Non-canonical if `sprs` does not support it, e.g. with duplicate indices.
+fn read_csr<B: Backend>(
+    container: &DataContainer<B>,
+    value_dtype: ScalarType,
+    index_dtype: ScalarType,
+) -> Result<ArrayData> {
+    macro_rules! index_fun {
+        ($index_type:ident, $index_variant:ident) => {{
+            macro_rules! value_fun {
+                ($value_type:ident) => {
+                    sparse::read_csr_any::<B, $value_type, $index_type>(container)
+                };
+            }
+            crate::macros::dyn_match!(value_dtype, ScalarType, value_fun)
+        }};
+    }
+    crate::macros::dyn_index_match!(index_dtype, ScalarType, index_fun)
+}
+
+fn read_select_csr<B: Backend, S: AsRef<SelectInfoElem>>(
+    container: &DataContainer<B>,
+    value_dtype: ScalarType,
+    index_dtype: ScalarType,
+    shape: &Shape,
+    info: &[S],
+) -> Result<ArrayData> {
+    macro_rules! index_fun {
+        ($index_type:ident, $index_variant:ident) => {{
+            macro_rules! value_fun {
+                ($value_type:ident) => {
+                    sparse::read_select_csr_any::<B, $value_type, $index_type, S>(
+                        container, shape, info,
+                    )
+                };
+            }
+            crate::macros::dyn_match!(value_dtype, ScalarType, value_fun)
+        }};
+    }
+    crate::macros::dyn_index_match!(index_dtype, ScalarType, index_fun)
+}
+
 impl Readable for ArrayData {
     fn read<B: Backend>(container: &DataContainer<B>) -> Result<Self> {
         match container.encoding_type()? {
             DataType::Categorical | DataType::Array(_) => {
                 DynArray::read(container).map(ArrayData::Array)
             }
-            // fall back for CSR data that sprs rejects (e.g. duplicate indices)
-            DataType::CsrMatrix { dtype, index_dtype } => {
-                DynIndSparseMatrix::read_with_types(container, dtype, index_dtype)
-                    .map(ArrayData::CsrMatrix)
-                    .or_else(|_| {
-                        DynCsrNonCanonical::read(container).map(ArrayData::CsrNonCanonical)
-                    })
-            }
+            DataType::CsrMatrix { dtype, index_dtype } => read_csr(container, dtype, index_dtype),
             DataType::CscMatrix { dtype, index_dtype } => {
                 DynIndSparseMatrix::read_with_types(container, dtype, index_dtype)
                     .map(ArrayData::CscMatrix)
@@ -352,16 +386,30 @@ impl ReadableArray for ArrayData {
         B: Backend,
         S: AsRef<SelectInfoElem>,
     {
-        match container.encoding_type()? {
+        let shape = Self::get_shape(container)?;
+        Self::read_select_as(container, container.encoding_type()?, &shape, info)
+    }
+}
+
+impl ArrayData {
+    /// Read a part with known type and shape. Looking them up is slow.
+    pub(crate) fn read_select_as<B, S>(
+        container: &DataContainer<B>,
+        dtype: DataType,
+        shape: &Shape,
+        info: &[S],
+    ) -> Result<Self>
+    where
+        B: Backend,
+        S: AsRef<SelectInfoElem>,
+    {
+        match dtype {
             DataType::Categorical | DataType::Array(_) => {
                 DynArray::read_select(container, info).map(ArrayData::Array)
             }
-            // Like `read`: fall back for CSR data that sprs rejects
-            DataType::CsrMatrix { .. } => DynIndSparseMatrix::read_select(container, info)
-                .map(ArrayData::CsrMatrix)
-                .or_else(|_| {
-                    DynCsrNonCanonical::read_select(container, info).map(ArrayData::CsrNonCanonical)
-                }),
+            DataType::CsrMatrix { dtype, index_dtype } => {
+                read_select_csr(container, dtype, index_dtype, shape, info)
+            }
             DataType::CscMatrix { .. } => {
                 DynIndSparseMatrix::read_select(container, info).map(ArrayData::CscMatrix)
             }

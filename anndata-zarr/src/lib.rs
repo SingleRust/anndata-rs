@@ -477,26 +477,23 @@ impl DatasetOp<Zarr> for ZarrDataset {
             D: Dimension,
         {
             let sel = SelectInfoBounds::new(&selection, &dataset.shape())?;
+            // `zarrs` decodes the chunks using rayon
+            let retrieve = |subset: &ArraySubset| {
+                run_isolated(|| {
+                    dataset
+                        .dataset
+                        .retrieve_array_subset_sharded_opt::<ndarray::ArrayD<T>>(
+                            &dataset.cache,
+                            subset,
+                            &zarrs::array::CodecOptions::default(),
+                        )
+                })
+            };
             if let Some(subset) = to_array_subset(&sel) {
-                let arr = dataset
-                    .dataset
-                    .retrieve_array_subset_sharded_opt::<ndarray::ArrayD<T>>(
-                        &dataset.cache,
-                        &subset,
-                        &zarrs::array::CodecOptions::default(),
-                    )?
-                    .into_dimensionality::<D>()?;
-                Ok(arr)
+                Ok(retrieve(&subset)?.into_dimensionality::<D>()?)
             } else {
                 // Read the entire array and then select the slice.
-                let arr = dataset
-                    .dataset
-                    .retrieve_array_subset_sharded_opt::<ndarray::ArrayD<T>>(
-                        &dataset.cache,
-                        &dataset.dataset.subset_all(),
-                        &zarrs::array::CodecOptions::default(),
-                    )?
-                    .into_dimensionality::<D>()?;
+                let arr = retrieve(&dataset.dataset.subset_all())?.into_dimensionality::<D>()?;
                 select(arr.view(), selection)
             }
         }

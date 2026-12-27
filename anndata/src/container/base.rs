@@ -1,5 +1,5 @@
 use crate::{
-    backend::{AttributeOp, Backend, DataContainer, DataType, GroupOp},
+    backend::{AttributeOp, Backend, DataContainer, DataType, GroupOp, run_on_elements},
     data::index::VecVecIndex,
     data::*,
 };
@@ -499,7 +499,8 @@ impl<B: Backend> InnerArrayElem<B> {
     pub(crate) fn save(&mut self, data: ArrayData) -> Result<()> {
         let new = data.overwrite(std::mem::take(&mut self.container))?;
         let _ = std::mem::replace(&mut self.container, new);
-        self.dtype = data.data_type();
+        // Index type can differ between file and memory.
+        self.dtype = self.container.encoding_type()?;
         self.shape = data.shape();
         if self.element.is_some() {
             self.element = Some(data);
@@ -530,7 +531,9 @@ impl<B: Backend> InnerArrayElem<B> {
         } else {
             match self.element.as_ref() {
                 Some(data) => data.try_select(selection),
-                None => ArrayData::read_select(&self.container, selection),
+                None => {
+                    ArrayData::read_select_as(&self.container, self.dtype, &self.shape, selection)
+                }
             }
         }
     }
@@ -576,6 +579,7 @@ impl<B: Backend> InnerArrayElem<B> {
         self.shape = data.shape();
         let new = data.overwrite(std::mem::take(&mut self.container))?;
         let _ = std::mem::replace(&mut self.container, new);
+        self.dtype = self.container.encoding_type()?;
         if self.element.is_some() {
             self.element = Some(data);
         }
@@ -868,11 +872,12 @@ impl<B: Backend> InnerStackedArrayElem<B> {
         D: TryFrom<ArrayData>,
         <D as TryFrom<ArrayData>>::Error: Into<anyhow::Error>,
     {
-        let arrays: Vec<_> = self
-            .elems
-            .par_iter()
-            .map(|x| x.inner()?.data())
-            .collect::<Result<_>>()?;
+        let arrays: Vec<_> = run_on_elements(|| {
+            self.elems
+                .par_iter()
+                .map(|x| x.inner()?.data())
+                .collect::<Result<_>>()
+        })?;
         Stackable::vstack(arrays.into_iter())?
             .try_into()
             .map_err(Into::into)
@@ -972,19 +977,20 @@ impl<B: Backend> InnerStackedArrayElem<B> {
         <D as TryFrom<ArrayData>>::Error: Into<anyhow::Error>,
     {
         let (indices, mapping, rest) = self.split_selection(selection)?;
-        let arrays: Vec<ArrayData> = self
-            .elems
-            .par_iter()
-            .enumerate()
-            .flat_map(|(i, el)| {
-                indices.get(&i).map(|idx| {
-                    let select: SmallVec<[_; 3]> = std::iter::once(idx)
-                        .chain(rest.iter().map(AsRef::as_ref))
-                        .collect();
-                    el.inner()?.select(select.as_slice())
+        let arrays: Vec<ArrayData> = run_on_elements(|| {
+            self.elems
+                .par_iter()
+                .enumerate()
+                .flat_map(|(i, el)| {
+                    indices.get(&i).map(|idx| {
+                        let select: SmallVec<[_; 3]> = std::iter::once(idx)
+                            .chain(rest.iter().map(AsRef::as_ref))
+                            .collect();
+                        el.inner()?.select(select.as_slice())
+                    })
                 })
-            })
-            .collect::<Result<_>>()?;
+                .collect::<Result<_>>()
+        })?;
         Self::restore_order(Stackable::vstack(arrays.into_iter())?, mapping)
     }
 

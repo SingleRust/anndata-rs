@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use crate::backend::{
     AttributeOp, Backend, BackendData, DataContainer, DatasetOp, GroupOp, IoError, ScalarType,
+    run_isolated,
 };
 use crate::data::array::{
     CategoricalArray, DynArray,
@@ -101,8 +102,7 @@ impl Readable for DataFrame {
         let shape = DataFrame::get_shape(container)?;
         let columns: Vec<String> = container.get_attr("column-order")?;
         let group = container.as_group()?;
-        Ok(DataFrame::new(
-            shape[0],
+        let columns = run_isolated(|| {
             columns
                 .into_par_iter()
                 .map(|name| {
@@ -113,8 +113,9 @@ impl Readable for DataFrame {
                     series.rename(name_str.into());
                     Ok(series.into())
                 })
-                .collect::<Result<Vec<_>>>()?,
-        )?)
+                .collect::<Result<Vec<_>>>()
+        })?;
+        Ok(DataFrame::new(shape[0], columns)?)
     }
 }
 
@@ -127,11 +128,22 @@ impl HasShape for DataFrame {
 impl Selectable for DataFrame {
     /// Panics if `info` selects a column more than once, which [`try_select`](Selectable::try_select) rejects.
     fn select(&self, info: &SelectInfoBounds) -> Self {
+        use rayon::prelude::*;
         let (rows, cols) = (&info.as_ref()[0], &info.as_ref()[1]);
         let columns = self.get_column_names();
         let ridx = rows.iter().map(|x| x as IdxSize).collect();
+        let ridx = ChunkedArray::from_vec("idx".into(), ridx);
         self.select(cols.iter().map(|i| columns[i].as_str()))
-            .and_then(|df| df.take(&ChunkedArray::from_vec("idx".into(), ridx)))
+            .and_then(|df| {
+                // `DataFrame::take` uses the thread pool of polars, which can deadlock.
+                let taken = run_isolated(|| {
+                    df.columns()
+                        .par_iter()
+                        .map(|x| x.take(&ridx))
+                        .collect::<Result<_, _>>()
+                })?;
+                DataFrame::new(ridx.len(), taken)
+            })
             .expect("selection was checked against the shape and for duplicate columns")
     }
 

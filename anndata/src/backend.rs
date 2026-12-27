@@ -1,8 +1,13 @@
 mod datatype;
+mod memory;
+mod pool;
 use crate::data::{
     DynArray, SelectInfo, SelectInfoBounds, SelectInfoElem, SelectInfoElemBounds, Shape,
 };
 pub use datatype::{BackendData, DataType, ScalarType};
+pub use memory::{MIN_HUGE_PAGES_BYTES, advise_huge_pages};
+pub(crate) use pool::run_on_elements;
+pub use pool::{PerProcess, run_isolated};
 
 use anyhow::{Result, bail};
 use core::fmt::{Debug, Formatter};
@@ -653,14 +658,16 @@ pub fn read_containers<B: Backend, T: Send>(
     f: impl Fn(DataContainer<B>) -> Result<T> + Sync + Send,
 ) -> Result<HashMap<String, T>> {
     use rayon::prelude::*;
-    group
-        .list()?
-        .into_par_iter()
-        .map(|k| {
-            let v = f(DataContainer::open(group, &k)?)?;
-            Ok((k, v))
-        })
-        .collect()
+    let names = group.list()?;
+    run_isolated(|| {
+        names
+            .into_par_iter()
+            .map(|k| {
+                let v = f(DataContainer::open(group, &k)?)?;
+                Ok((k, v))
+            })
+            .collect()
+    })
 }
 
 #[cfg(test)]

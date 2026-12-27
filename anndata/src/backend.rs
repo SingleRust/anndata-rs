@@ -206,6 +206,22 @@ pub trait GroupOp<B: Backend + ?Sized> {
         shape: &Shape,
         config: WriteConfig,
     ) -> Result<B::Dataset>;
+
+    /// Like [`new_empty_dataset`](Self::new_empty_dataset), for a dataset that grows along
+    /// the first axis.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the dataset cannot be created, e.g. `name` already exists.
+    fn new_growing_dataset<T: BackendData>(
+        &self,
+        name: &str,
+        shape: &Shape,
+        config: WriteConfig,
+    ) -> Result<B::Dataset> {
+        self.new_empty_dataset::<T>(name, shape, config)
+    }
+
     /// Open an existing dataset.
     ///
     /// # Errors

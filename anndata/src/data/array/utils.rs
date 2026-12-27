@@ -4,7 +4,7 @@ use crate::backend::{
 };
 use crate::data::{SelectInfoElem, Shape};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use itertools::Itertools;
 use num::Integer;
 use num::traits::{FromPrimitive, ToPrimitive};
@@ -19,16 +19,20 @@ pub enum FormatError {
     NonmonotonicMinorIndices,
     DuplicateEntry,
 }
-use ndarray::{Array2, ArrayView, RemoveAxis};
+use ndarray::{Array2, ArrayD, ArrayView, ArrayViewD, Axis, RemoveAxis};
 use smallvec::SmallVec;
 
 use super::CsrNonCanonical;
+
+/// Limit for rows that wait for a full storage block.
+const MAX_PENDING_BYTES: usize = 128 << 20;
 
 pub struct ExtendableDataset<B: Backend, T> {
     dataset: B::Dataset,
     capacity: Shape,
     size: Shape,
-    elem_type: std::marker::PhantomData<T>,
+    /// Rows that do not fill a storage block yet.
+    pending: Option<Box<ArrayD<T>>>,
 }
 
 impl<B: Backend, T: BackendData> ExtendableDataset<B, T> {
@@ -42,7 +46,7 @@ impl<B: Backend, T: BackendData> ExtendableDataset<B, T> {
         G: GroupOp<B>,
     {
         let block_size = alloc_block_size_with_shape(&capacity, 16384);
-        let dataset = group.new_empty_dataset::<T>(
+        let dataset = group.new_growing_dataset::<T>(
             name,
             &capacity,
             WriteConfig {
@@ -54,7 +58,7 @@ impl<B: Backend, T: BackendData> ExtendableDataset<B, T> {
             dataset,
             size: std::iter::repeat_n(0, capacity.ndim()).collect(),
             capacity,
-            elem_type: std::marker::PhantomData,
+            pending: None,
         })
     }
 
@@ -94,6 +98,54 @@ impl<B: Backend, T: BackendData> ExtendableDataset<B, T> {
     ///
     /// Returns an error if the shapes of the existing data and `data` differ on a non-extended axis, or the backend fails to resize or write the dataset.
     pub fn extend<D: RemoveAxis>(&mut self, axis: usize, data: ArrayView<'_, T, D>) -> Result<()> {
+        let mut data = data.into_dyn();
+        if axis != 0 {
+            self.flush()?;
+            return self.write(axis, data);
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        let rows = self.rows_per_write(&data);
+        if let Some(mut pending) = self.pending.take() {
+            let missing = rows.saturating_sub(pending.len_of(Axis(0)));
+            let missing = missing.min(data.len_of(Axis(0)));
+            let (start, rest) = data.split_at(Axis(0), missing);
+            pending
+                .append(Axis(0), start)
+                .context("Cannot concatenate arrays of different shapes")?;
+            if pending.len_of(Axis(0)) < rows {
+                self.pending = Some(pending);
+                return Ok(());
+            }
+            self.write(0, pending.view())?;
+            data = rest;
+        }
+        let full = data.len_of(Axis(0)) / rows * rows;
+        let (full, rest) = data.split_at(Axis(0), full);
+        self.write(0, full)?;
+        if !rest.is_empty() {
+            self.pending = Some(Box::new(rest.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Rows of whole storage blocks, unless these are too large to keep in memory.
+    fn rows_per_write(&self, data: &ArrayViewD<'_, T>) -> usize {
+        let row_bytes = data.len() / data.len_of(Axis(0)) * size_of::<T>();
+        let max = (MAX_PENDING_BYTES / row_bytes.max(1)).max(1);
+        let block = self.dataset.write_block_shape();
+        block.map_or(1, |x| x[0].clamp(1, max))
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        match self.pending.take() {
+            Some(pending) => self.write(0, pending.view()),
+            None => Ok(()),
+        }
+    }
+
+    fn write(&mut self, axis: usize, data: ArrayViewD<'_, T>) -> Result<()> {
         if !data.is_empty() {
             let (new_size, slice): (Vec<usize>, SmallVec<[SelectInfoElem; 3]>) = self
                 .size
@@ -127,6 +179,7 @@ impl<B: Backend, T: BackendData> ExtendableDataset<B, T> {
     ///
     /// Returns an error if the backend fails to resize the dataset.
     pub fn finish(mut self) -> Result<B::Dataset> {
+        self.flush()?;
         self.dataset.reshape(&self.size)?;
         Ok(self.dataset)
     }

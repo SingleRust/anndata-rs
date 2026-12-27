@@ -226,15 +226,16 @@ impl GroupOp<Zarr> for ZarrStore {
         shape: &Shape,
         config: WriteConfig,
     ) -> Result<<Zarr as Backend>::Dataset> {
-        let path = canoincalize_path(name);
-        let array = new_empty_dataset_helper::<T, _>(self.inner.clone(), &path, shape, config)?;
-        array.store_metadata()?;
-        let cache = zarrs::array::ArrayShardedReadableExtCache::new(&array);
-        Ok(ZarrDataset {
-            dataset: array,
-            cache,
-            store: self.clone(),
-        })
+        create_dataset::<T>(self, &canoincalize_path(name), shape, config, false)
+    }
+
+    fn new_growing_dataset<T: BackendData>(
+        &self,
+        name: &str,
+        shape: &Shape,
+        config: WriteConfig,
+    ) -> Result<<Zarr as Backend>::Dataset> {
+        create_dataset::<T>(self, &canoincalize_path(name), shape, config, true)
     }
 
     fn open_dataset(&self, name: &str) -> Result<<Zarr as Backend>::Dataset, IoError> {
@@ -315,19 +316,16 @@ impl GroupOp<Zarr> for ZarrGroup {
         shape: &Shape,
         config: WriteConfig,
     ) -> Result<<Zarr as Backend>::Dataset> {
-        let array = new_empty_dataset_helper::<T, _>(
-            self.store.inner.clone(),
-            &self.child_path(name)?,
-            shape,
-            config,
-        )?;
-        array.store_metadata()?;
-        let cache = zarrs::array::ArrayShardedReadableExtCache::new(&array);
-        Ok(ZarrDataset {
-            dataset: array,
-            cache,
-            store: self.store.clone(),
-        })
+        create_dataset::<T>(&self.store, &self.child_path(name)?, shape, config, false)
+    }
+
+    fn new_growing_dataset<T: BackendData>(
+        &self,
+        name: &str,
+        shape: &Shape,
+        config: WriteConfig,
+    ) -> Result<<Zarr as Backend>::Dataset> {
+        create_dataset::<T>(&self.store, &self.child_path(name)?, shape, config, true)
     }
 
     fn open_dataset(&self, name: &str) -> Result<<Zarr as Backend>::Dataset, IoError> {
@@ -688,11 +686,47 @@ fn compute_shard_shape(chunk_size: &[u64], element_size: u64, shape: &[u64]) -> 
     chunk_size.iter().map(|c| c * chunks_per_shard).collect()
 }
 
+/// Level 7 takes 1.5 times as long, for files of the same size.
+const ZSTD_LEVEL: i32 = 3;
+
+/// Shard shape for an array that grows along the first axis: as wide as the array.
+fn compute_growing_shard_shape(chunk_size: &[u64], element_size: u64, shape: &[u64]) -> Vec<u64> {
+    const TARGET_SHARD_SIZE: u64 = 8 << 20;
+    let mut shard: Vec<u64> = chunk_size
+        .iter()
+        .zip(shape)
+        .map(|(c, s)| s.next_multiple_of(*c).max(*c))
+        .collect();
+    shard[0] = chunk_size[0];
+    let bytes = shard.iter().product::<u64>() * element_size;
+    shard[0] *= (TARGET_SHARD_SIZE / bytes).max(1);
+    shard
+}
+
+fn create_dataset<T: BackendData>(
+    store: &ZarrStore,
+    path: &str,
+    shape: &Shape,
+    config: WriteConfig,
+    is_growing: bool,
+) -> Result<ZarrDataset> {
+    let dataset =
+        new_empty_dataset_helper::<T, _>(store.inner.clone(), path, shape, config, is_growing)?;
+    dataset.store_metadata()?;
+    let cache = zarrs::array::ArrayShardedReadableExtCache::new(&dataset);
+    Ok(ZarrDataset {
+        dataset,
+        cache,
+        store: store.clone(),
+    })
+}
+
 fn new_empty_dataset_helper<T: BackendData, S: ?Sized>(
     store: Arc<S>,
     path: &str,
     shape: &Shape,
     config: WriteConfig,
+    is_growing: bool,
 ) -> Result<zarrs::array::Array<S>> {
     let (datatype, fill) = match T::DTYPE {
         ScalarType::U8 => (data_type::uint8(), FillValue::from(0u8)),
@@ -736,7 +770,12 @@ fn new_empty_dataset_helper<T: BackendData, S: ?Sized>(
         && use_sharding
     {
         let element_size = u64::try_from(fixed_size)?;
-        let shard_shape = compute_shard_shape(
+        let compute = if is_growing {
+            compute_growing_shard_shape
+        } else {
+            compute_shard_shape
+        };
+        let shard_shape = compute(
             &chunk_size,
             element_size,
             shape
@@ -753,7 +792,8 @@ fn new_empty_dataset_helper<T: BackendData, S: ?Sized>(
                 .collect::<Result<Vec<NonZeroU64>, _>>()?,
             &datatype,
         );
-        sharding_codec_builder.bytes_to_bytes_codecs(vec![Arc::new(ZstdCodec::new(7, false))]);
+        sharding_codec_builder
+            .bytes_to_bytes_codecs(vec![Arc::new(ZstdCodec::new(ZSTD_LEVEL, false))]);
         // For 1D arrays, use lexicographic ordering to improve performance for contiguous reads.
         // TODO: morton ordering for 2D, possibly: https://github.com/zarrs/zarrs/pull/364
         let mut sharding_codec = sharding_codec_builder.build();
@@ -775,7 +815,7 @@ fn new_empty_dataset_helper<T: BackendData, S: ?Sized>(
             datatype,
             fill,
         )
-        .bytes_to_bytes_codecs(vec![Arc::new(ZstdCodec::new(7, false))])
+        .bytes_to_bytes_codecs(vec![Arc::new(ZstdCodec::new(ZSTD_LEVEL, false))])
         .build(store, path)?
     };
 

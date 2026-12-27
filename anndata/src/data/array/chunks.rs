@@ -10,6 +10,9 @@ use itertools::Itertools;
 use ndarray::{Array, Array1, ArrayD, ArrayView1, RemoveAxis};
 use sprs::{CsMatI, SpIndex};
 
+/// Initial rows of a dataset that is written in blocks.
+const GROWING_ROWS: usize = 16384;
+
 pub enum MatrixBuilder<B: Backend> {
     CsrMatrix(CsrMatrixBuilder<B>),
     Array(ArrayBuilder<B>),
@@ -81,7 +84,7 @@ impl<B: Backend> CsrMatrixBuilder<B> {
 
         let data = ArrayBuilder::new(&group, "data", dtype, 1)?;
         let indices: ExtendableDataset<B, i64> =
-            ExtendableDataset::with_capacity(&group, "indices", 1000.into())?;
+            ExtendableDataset::with_capacity(&group, "indices", GROWING_ROWS.into())?;
 
         Ok(Self {
             indices,
@@ -105,7 +108,8 @@ impl<B: Backend> CsrMatrixBuilder<B> {
             let c = mat.cols();
             if *builder.num_cols.get_or_insert(c) == c {
                 builder.num_rows += mat.rows();
-                let (indptr, indices, data) = mat.into_raw_storage();
+                let indptr = mat.indptr().to_proper().into_owned();
+                let (_, indices, data) = mat.into_raw_storage();
 
                 for &x in &indptr[..indptr.len() - 1] {
                     builder.indptr.push(i64::try_from(x + builder.nnz)?);
@@ -175,11 +179,13 @@ impl<B: Backend> ArrayBuilder<B> {
     where
         G: GroupOp<B>,
     {
-        let chunk_size = vec![1000; ndim].into();
+        let mut capacity = vec![1000; ndim];
+        capacity[0] = GROWING_ROWS;
+        let capacity = capacity.into();
         macro_rules! fun {
             ($ty:ident) => {
                 paste::paste! {
-                    Self::[<$ty:camel>](ExtendableDataset::with_capacity(location, name, chunk_size)?)
+                    Self::[<$ty:camel>](ExtendableDataset::with_capacity(location, name, capacity)?)
                 }
             };
         }
@@ -276,15 +282,11 @@ impl<D: RemoveAxis, T: BackendData> ArrayChunk for Array<T, D> {
         G: GroupOp<B>,
     {
         let mut iter = iter.peekable();
-        let chunk_size = iter
-            .peek()
-            .context("input iterator is empty")?
-            .shape()
-            .iter()
-            .map(|&x| x.min(1000))
-            .collect();
+        let first = iter.peek().context("input iterator is empty")?;
+        let mut capacity = first.shape().to_vec();
+        capacity[0] = GROWING_ROWS;
         let mut data: ExtendableDataset<B, T> =
-            ExtendableDataset::with_capacity(location, name, chunk_size)?;
+            ExtendableDataset::with_capacity(location, name, capacity.into())?;
 
         iter.try_for_each(|x| data.extend(0, x.view()))?;
         let dataset = data.finish()?;
@@ -393,13 +395,7 @@ impl<N: BackendData + std::fmt::Debug, T: BackendData + SpIndex + num::Integer +
                 (mat.cols(), mat.rows())
             };
             let indptr = mat.indptr();
-            writer.add(
-                outer,
-                inner,
-                indptr.raw_storage(),
-                mat.indices(),
-                mat.data(),
-            )?;
+            writer.add(outer, inner, &indptr.to_proper(), mat.indices(), mat.data())?;
         }
         writer.finish()
     }
@@ -427,9 +423,9 @@ impl<B: Backend, N: BackendData> CompressedWriter<B, N> {
         group.new_attr("encoding-version", "0.1.0")?;
         group.new_attr("h5sparse_format", format)?;
         Ok(Self {
-            indptr: ExtendableDataset::with_capacity(&group, "indptr", 1000.into())?,
-            indices: ExtendableDataset::with_capacity(&group, "indices", 1000.into())?,
-            data: ExtendableDataset::with_capacity(&group, "data", 1000.into())?,
+            indptr: ExtendableDataset::with_capacity(&group, "indptr", GROWING_ROWS.into())?,
+            indices: ExtendableDataset::with_capacity(&group, "indices", GROWING_ROWS.into())?,
+            data: ExtendableDataset::with_capacity(&group, "data", GROWING_ROWS.into())?,
             group,
             is_csr,
             num_outer: 0,

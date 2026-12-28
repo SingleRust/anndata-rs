@@ -36,14 +36,13 @@ impl MetaData {
     }
 
     pub(crate) fn save<B: Backend, A: AttributeOp<B>>(self, loc: &mut A) -> Result<()> {
-        loc.new_attr("encoding-type", self.encoding_type)?;
-        loc.new_attr("encoding-version", self.version)?;
-        if let Some(metadata) = self.metadata {
-            for (key, value) in metadata {
-                loc.new_attr(&key, value)?;
-            }
-        }
-        Ok(())
+        let mut attrs = vec![
+            ("encoding-type", self.encoding_type.into()),
+            ("encoding-version", self.version.into()),
+        ];
+        let metadata = self.metadata.unwrap_or_default();
+        attrs.extend(metadata.iter().map(|(k, v)| (k.as_str(), v.clone())));
+        loc.new_json_attrs(&attrs)
     }
 }
 

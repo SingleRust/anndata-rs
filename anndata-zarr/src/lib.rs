@@ -382,12 +382,16 @@ impl AttributeOp<Zarr> for ZarrGroup {
 
     /// Write an attribute at a given location.
     fn new_json_attr(&mut self, name: &str, value: &Value) -> Result<()> {
+        self.new_json_attrs(&[(name, value.clone())])
+    }
+
+    /// All attributes are in one file.
+    fn new_json_attrs(&mut self, attrs: &[(&str, Value)]) -> Result<()> {
         self.store.prepare_change(self.group.path().as_str())?;
         // Could be from before a change
         self.group.set_consolidated_metadata(None);
-        self.group
-            .attributes_mut()
-            .insert(name.to_string(), value.clone());
+        let attrs = attrs.iter().map(|(k, v)| ((*k).to_owned(), v.clone()));
+        self.group.attributes_mut().extend(attrs);
         self.group.store_metadata()?;
         Ok(())
     }
@@ -415,11 +419,14 @@ impl AttributeOp<Zarr> for ZarrDataset {
 
     /// Write an attribute at a given location.
     fn new_json_attr(&mut self, name: &str, value: &Value) -> Result<()> {
+        self.new_json_attrs(&[(name, value.clone())])
+    }
+
+    fn new_json_attrs(&mut self, attrs: &[(&str, Value)]) -> Result<()> {
         self.store
             .prepare_change(edit::parent(self.dataset.path().as_str()))?;
-        self.dataset
-            .attributes_mut()
-            .insert(name.to_string(), value.clone());
+        let attrs = attrs.iter().map(|(k, v)| ((*k).to_owned(), v.clone()));
+        self.dataset.attributes_mut().extend(attrs);
         self.dataset.store_metadata()?;
         Ok(())
     }

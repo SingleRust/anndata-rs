@@ -5,6 +5,7 @@ use anndata::{AnnData, AnnDataOp, ArrayElemOp, AxisArraysOp};
 use ndarray::{Array, Array1, Array2, array};
 use std::path::Path;
 use tempfile::{TempDir, tempdir};
+use zarrs_storage::storage_adapter::performance_metrics::PerformanceMetricsStorageAdapter;
 
 const GROUP_V2: &str = r#"{"zarr_format": 2}"#;
 const GROUP_V3: &str = r#"{"zarr_format": 3, "node_type": "group", "attributes": {"a": "b"},
@@ -313,4 +314,37 @@ fn test_chunk_shape() {
     for (shape, expected) in growing {
         assert_eq!(growing_chunk_shape(shape, 262_144), expected, "{shape:?}");
     }
+}
+
+#[test]
+fn test_attributes_are_written_together() -> Result<()> {
+    for version in [Version::V2, Version::V3] {
+        let folder = python_store(version);
+        let store = ZarrStore::open(folder.path())?;
+        let counter = Arc::new(PerformanceMetricsStorageAdapter::new(store.inner.clone()));
+        let store = ZarrStore {
+            inner: counter.clone(),
+            ..store
+        };
+        let mut group = store.open_group("g")?;
+        let mut dataset = group.open_dataset("x")?;
+        let attrs = [("b", 1.into()), ("c", "d".into()), ("e", vec![2, 3].into())];
+        store.prepare_change("g")?;
+        let before = counter.writes();
+        group.new_json_attrs(&attrs)?;
+        dataset.new_json_attrs(&attrs)?;
+        // Version 2 has a file for attributes and one for the rest
+        let n_files = if version == Version::V2 { 2 } else { 1 };
+        assert_eq!(counter.writes() - before, 2 * n_files);
+
+        let group = Zarr::open(folder.path())?.open_group("g")?;
+        assert_eq!(group.get_attr::<String>("a")?, "b");
+        let dataset = group.open_dataset("x")?;
+        for (name, value) in &attrs {
+            assert_eq!(&group.get_json_attr(name)?, value);
+            assert_eq!(&dataset.get_json_attr(name)?, value);
+        }
+        assert_eq!(dataset.read_array::<i32, _>()?, array![1, 2]);
+    }
+    Ok(())
 }

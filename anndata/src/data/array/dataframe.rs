@@ -332,9 +332,11 @@ impl DataFrameIndex {
                 }
             }
             Index::Range(range) => {
-                data.new_attr("index_type", "range")?;
-                data.new_attr("start", range.start as u64)?;
-                data.new_attr("end", range.end as u64)?;
+                data.new_json_attrs(&[
+                    ("index_type", "range".into()),
+                    ("start", range.start.into()),
+                    ("end", range.end.into()),
+                ])?;
             }
         }
         Ok(())

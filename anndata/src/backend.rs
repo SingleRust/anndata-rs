@@ -309,6 +309,17 @@ pub trait AttributeOp<B: Backend + ?Sized> {
     /// Returns an error if the attribute cannot be written.
     fn new_json_attr(&mut self, name: &str, value: &Value) -> Result<()>;
 
+    /// Write several attributes. Some backends need only one request for all of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an attribute cannot be written.
+    fn new_json_attrs(&mut self, attrs: &[(&str, Value)]) -> Result<()> {
+        attrs
+            .iter()
+            .try_for_each(|(name, value)| self.new_json_attr(name, value))
+    }
+
     /// Read the attribute `name` as a JSON value.
     ///
     /// # Errors
@@ -551,6 +562,13 @@ impl<B: Backend> AttributeOp<B> for DataContainer<B> {
         match self {
             DataContainer::Group(g) => g.new_json_attr(name, value),
             DataContainer::Dataset(d) => d.new_json_attr(name, value),
+            DataContainer::Null => bail!("Null container"),
+        }
+    }
+    fn new_json_attrs(&mut self, attrs: &[(&str, Value)]) -> Result<()> {
+        match self {
+            DataContainer::Group(g) => g.new_json_attrs(attrs),
+            DataContainer::Dataset(d) => d.new_json_attrs(attrs),
             DataContainer::Null => bail!("Null container"),
         }
     }

@@ -78,9 +78,11 @@ pub struct CsrMatrixBuilder<B: Backend> {
 impl<B: Backend> CsrMatrixBuilder<B> {
     fn new<G: GroupOp<B>>(location: &G, name: &str, dtype: ScalarType) -> Result<Self> {
         let mut group = location.new_group(name)?;
-        group.new_attr("encoding-type", "csr_matrix")?;
-        group.new_attr("encoding-version", "0.1.0")?;
-        group.new_attr("h5sparse_format", "csr")?;
+        group.new_json_attrs(&[
+            ("encoding-type", "csr_matrix".into()),
+            ("encoding-version", "0.1.0".into()),
+            ("h5sparse_format", "csr".into()),
+        ])?;
 
         let data = ArrayBuilder::new(&group, "data", dtype, 1)?;
         let indices: ExtendableDataset<B, i64> =
@@ -212,8 +214,10 @@ impl<B: Backend> ArrayBuilder<B> {
         }
         let (dataset, encoding_type) = crate::macros::dyn_map!(self, Self, fun);
         let mut container = DataContainer::<B>::Dataset(dataset);
-        container.new_attr("encoding-type", encoding_type)?;
-        container.new_attr("encoding-version", "0.2.0")?;
+        container.new_json_attrs(&[
+            ("encoding-type", encoding_type.into()),
+            ("encoding-version", "0.2.0".into()),
+        ])?;
         Ok(container)
     }
 }
@@ -296,8 +300,10 @@ impl<D: RemoveAxis, T: BackendData> ArrayChunk for Array<T, D> {
             "array"
         };
         let mut container = DataContainer::<B>::Dataset(dataset);
-        container.new_attr("encoding-type", encoding_type)?;
-        container.new_attr("encoding-version", "0.2.0")?;
+        container.new_json_attrs(&[
+            ("encoding-type", encoding_type.into()),
+            ("encoding-version", "0.2.0".into()),
+        ])?;
         Ok(container)
     }
 }
@@ -419,9 +425,11 @@ impl<B: Backend, N: BackendData> CompressedWriter<B, N> {
     fn new<G: GroupOp<B>>(location: &G, name: &str, is_csr: bool) -> Result<Self> {
         let format = if is_csr { "csr" } else { "csc" };
         let mut group = location.new_group(name)?;
-        group.new_attr("encoding-type", format!("{format}_matrix").as_str())?;
-        group.new_attr("encoding-version", "0.1.0")?;
-        group.new_attr("h5sparse_format", format)?;
+        group.new_json_attrs(&[
+            ("encoding-type", format!("{format}_matrix").into()),
+            ("encoding-version", "0.1.0".into()),
+            ("h5sparse_format", format.into()),
+        ])?;
         Ok(Self {
             indptr: ExtendableDataset::with_capacity(&group, "indptr", GROWING_ROWS.into())?,
             indices: ExtendableDataset::with_capacity(&group, "indices", GROWING_ROWS.into())?,

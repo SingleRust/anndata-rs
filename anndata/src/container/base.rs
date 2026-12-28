@@ -108,6 +108,14 @@ impl<T> Slot<T> {
     }
 }
 
+/// Write `data` over the contents of `container`.
+fn replace<B: Backend>(container: &mut DataContainer<B>, data: &impl Writable) -> Result<()> {
+    container.check_writable()?;
+    data.check()?;
+    *container = data.overwrite(std::mem::take(container))?;
+    Ok(())
+}
+
 /// Locked inner data of a non-empty slot.
 pub type Inner<'a, T> = MappedMutexGuard<'a, T>;
 
@@ -210,8 +218,9 @@ impl<B: Backend> InnerDataFrameElem<B> {
             self.index.len() == index.len(),
             "cannot change the index as the lengths differ"
         );
+        self.container.check_writable()?;
+        index.overwrite(&mut self.container)?;
         self.index = index;
-        self.index.overwrite(&mut self.container)?;
         Ok(())
     }
 
@@ -263,8 +272,7 @@ impl<B: Backend> InnerDataFrameElem<B> {
             num_recs == 0 || self.index.len() == num_recs,
             "cannot update dataframe as lengths differ"
         );
-        let new = data.overwrite(std::mem::take(&mut self.container))?;
-        let _ = std::mem::replace(&mut self.container, new);
+        replace(&mut self.container, &data)?;
         self.column_names = data
             .get_column_names()
             .into_iter()
@@ -285,6 +293,7 @@ impl<B: Backend> InnerDataFrameElem<B> {
     where
         S: AsRef<SelectInfoElem>,
     {
+        self.container.check_writable()?;
         // Select before touching the index: reading the dataframe takes its
         // first dimension shape from the index stored in the container,
         // so we need to select the dataframe before we change the index so the selection is valid.
@@ -345,9 +354,12 @@ impl<B: Backend> DataFrameElem<B> {
     ///
     /// Returns an error if the backend fails to delete the stored data.
     pub fn clear(&self) -> Result<()> {
-        if let Some(elem) = self.extract() {
+        let mut slot = self.lock();
+        if let Some(elem) = slot.as_ref() {
+            elem.container.check_writable()?;
             DataContainer::delete(&elem.container)?;
         }
+        *slot = None;
         Ok(())
     }
 }
@@ -402,8 +414,7 @@ impl<B: Backend> InnerElem<B> {
     }
 
     pub(crate) fn save(&mut self, data: Data) -> Result<()> {
-        let new = data.overwrite(std::mem::take(&mut self.container))?;
-        let _ = std::mem::replace(&mut self.container, new);
+        replace(&mut self.container, &data)?;
         self.dtype = data.data_type();
         if self.element.is_some() {
             self.element = Some(data);
@@ -436,9 +447,12 @@ impl<B: Backend> Elem<B> {
     ///
     /// Returns an error if the backend fails to delete the stored data.
     pub fn clear(&self) -> Result<()> {
-        if let Some(elem) = self.extract() {
+        let mut slot = self.lock();
+        if let Some(elem) = slot.as_ref() {
+            elem.container.check_writable()?;
             DataContainer::delete(&elem.container)?;
         }
+        *slot = None;
         Ok(())
     }
 }
@@ -508,8 +522,7 @@ impl<B: Backend> InnerArrayElem<B> {
     }
 
     pub(crate) fn save(&mut self, data: ArrayData) -> Result<()> {
-        let new = data.overwrite(std::mem::take(&mut self.container))?;
-        let _ = std::mem::replace(&mut self.container, new);
+        replace(&mut self.container, &data)?;
         // Index type can differ between file and memory.
         self.dtype = self.container.encoding_type()?;
         self.shape = data.shape();
@@ -527,6 +540,7 @@ impl<B: Backend> InnerArrayElem<B> {
                 index.len() == self.shape[0],
                 "cannot set index as the lengths differ"
             );
+            self.container.check_writable()?;
             index.overwrite(&mut self.container)?;
         }
         Ok(())
@@ -596,15 +610,15 @@ impl<B: Backend> InnerArrayElem<B> {
     where
         S: AsRef<SelectInfoElem>,
     {
+        self.container.check_writable()?;
         self.prepare_select(selection)?;
         let data = match self.element.as_ref() {
             Some(data) => data.try_select(selection)?,
             None => ArrayData::read_select(&self.container, selection)?,
         };
 
+        replace(&mut self.container, &data)?;
         self.shape = data.shape();
-        let new = data.overwrite(std::mem::take(&mut self.container))?;
-        let _ = std::mem::replace(&mut self.container, new);
         self.dtype = self.container.encoding_type()?;
         if self.element.is_some() {
             self.element = Some(data);
@@ -650,9 +664,12 @@ impl<B: Backend> ArrayElem<B> {
     ///
     /// Returns an error if the backend fails to delete the stored data.
     pub fn clear(&self) -> Result<()> {
-        if let Some(elem) = self.extract() {
+        let mut slot = self.lock();
+        if let Some(elem) = slot.as_ref() {
+            elem.container.check_writable()?;
             DataContainer::delete(&elem.container)?;
         }
+        *slot = None;
         Ok(())
     }
 

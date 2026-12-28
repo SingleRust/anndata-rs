@@ -436,6 +436,11 @@ impl<B: Backend> AnnData<B> {
             slice.len() == 2,
             format!("subset only supports 2D selections, got {}", slice.len())
         );
+        ensure!(
+            !self.file.is_read_only(),
+            "cannot subset {}: the file is open read-only",
+            self.filename().display()
+        );
         let obs_ix = &slice[0];
         let var_ix = &slice[1];
         // Check the selection before modifying anything

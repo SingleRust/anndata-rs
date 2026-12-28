@@ -42,11 +42,16 @@ impl Element for DataFrame {
 }
 
 impl Writable for DataFrame {
+    fn check(&self) -> Result<()> {
+        self.columns().iter().try_for_each(check_column)
+    }
+
     fn write<B: Backend, G: GroupOp<B>>(
         &self,
         location: &G,
         name: &str,
     ) -> Result<DataContainer<B>> {
+        self.check()?;
         let mut group = match location.open_group(name) {
             Ok(group) => group,
             Err(IoError::NotFound(_)) => location.new_group(name)?,
@@ -69,28 +74,29 @@ impl Writable for DataFrame {
 
     /// Overwrite the data inplace.
     fn overwrite<B: Backend>(&self, mut container: DataContainer<B>) -> Result<DataContainer<B>> {
-        if let Ok(index_name) = container.get_attr::<String>("_index") {
-            for obj in container.as_group()?.list()? {
-                if obj != index_name {
-                    container.as_group()?.delete(&obj)?;
-                }
-            }
-            let n = self.height();
-            if n != 0 && n != index_len(&container, &index_name)? {
-                DataFrameIndex::from(self.height()).overwrite(&mut container)?;
-            }
-        } else {
-            for obj in container.as_group()?.list()? {
+        self.check()?;
+        let index_name = container.get_attr::<String>("_index").ok();
+        for obj in container.as_group()?.list()? {
+            if Some(&obj) != index_name.as_ref() {
                 container.as_group()?.delete(&obj)?;
             }
-            DataFrameIndex::from(self.height()).overwrite(&mut container)?;
+        }
+        self.metadata().save(&mut container)?;
+        let n = self.height();
+        match index_name {
+            Some(name) if n == 0 || n == index_len(&container, &name)? => {
+                if self.get_column_index(&name).is_some() {
+                    // Now the name of a column
+                    DataFrameIndex::read(&container)?.overwrite(&mut container)?;
+                }
+            }
+            _ => DataFrameIndex::from(n).overwrite(&mut container)?,
         }
 
         self.columns().iter().try_for_each(|x| {
             write_column(x, container.as_group()?, x.name())?;
             anyhow::Ok(())
         })?;
-        self.metadata().save(&mut container)?;
 
         Ok(container)
     }
@@ -315,10 +321,18 @@ impl DataFrameIndex {
         if let Ok(index_name) = container.get_attr::<String>("_index") {
             container.as_group()?.delete(&index_name)?;
         }
-        container.new_attr("_index", self.index_name.clone())?;
+        let columns: Vec<String> = container.get_attr("column-order").unwrap_or_default();
+        let mut name = self.index_name.clone();
+        if columns.contains(&name) {
+            "_index".clone_into(&mut name);
+        }
+        while columns.contains(&name) {
+            name.push('_');
+        }
+        container.new_attr("_index", name.clone())?;
         let group = container.as_group()?;
         let arr: Array1<String> = self.clone().into_iter().collect();
-        let mut data = arr.write(group, &self.index_name)?;
+        let mut data = arr.write(group, &name)?;
         match &self.index {
             Index::List(_) => {
                 data.new_attr("index_type", "list")?;
@@ -394,6 +408,29 @@ where
 fn index_len<B: Backend>(container: &DataContainer<B>, name: &str) -> Result<usize> {
     let (index, _) = DataContainer::<B>::open_values(container.as_group()?, name)?;
     Ok(index.shape()[0])
+}
+
+/// Whether [`write_column`] supports the type.
+fn check_column(series: &Column) -> Result<()> {
+    match series.dtype() {
+        DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::Float32
+        | DataType::Float64
+        | DataType::Boolean
+        | DataType::String => Ok(()),
+        DataType::Categorical(_, _) => Ok(series.cat32().map(|_| ())?),
+        other => bail!(
+            "column '{}' has an unsupported data type: {other:?}",
+            series.name()
+        ),
+    }
 }
 
 fn write_column<B: Backend, G: GroupOp<B>>(

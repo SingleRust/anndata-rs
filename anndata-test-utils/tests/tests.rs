@@ -377,6 +377,18 @@ fn test_concat_small() {
 }
 
 #[test]
+fn test_refused_changes() {
+    utils::test_refused_changes::<H5>();
+    utils::test_refused_changes::<Zarr>();
+}
+
+#[test]
+fn test_index_column() {
+    utils::test_index_column::<H5>();
+    utils::test_index_column::<Zarr>();
+}
+
+#[test]
 fn test_take_x() {
     utils::test_take_x::<H5>();
     utils::test_take_x::<Zarr>();

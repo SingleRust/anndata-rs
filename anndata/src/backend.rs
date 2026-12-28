@@ -186,6 +186,11 @@ pub trait StoreOp<B: Backend + ?Sized> {
     fn check_exists(&self) -> Result<()> {
         Ok(())
     }
+
+    /// Whether the store refuses all changes.
+    fn is_read_only(&self) -> bool {
+        false
+    }
 }
 
 pub trait GroupOp<B: Backend + ?Sized> {
@@ -675,6 +680,20 @@ impl<B: Backend> DataContainer<B> {
                 ))
             }
         }
+    }
+
+    /// Call before a change, which would otherwise fail halfway and leave wrong data in memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the container is `Null` or its store is read-only.
+    pub fn check_writable(&self) -> Result<()> {
+        ensure!(
+            !self.store()?.is_read_only(),
+            "cannot change {}: the file is open read-only",
+            self.path().display()
+        );
+        Ok(())
     }
 
     /// Delete the container from its store.

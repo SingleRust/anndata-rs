@@ -161,6 +161,10 @@ impl StoreOp<H5> for H5File {
     fn close(self) -> Result<()> {
         Ok(self.file.close()?)
     }
+
+    fn is_read_only(&self) -> bool {
+        self.file.is_read_only()
+    }
 }
 
 // Generic GroupOp implementations

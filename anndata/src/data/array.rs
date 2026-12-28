@@ -270,6 +270,13 @@ impl Element for ArrayData {
 }
 
 impl Writable for ArrayData {
+    fn check(&self) -> Result<()> {
+        match self {
+            ArrayData::DataFrame(data) => data.check(),
+            _ => Ok(()),
+        }
+    }
+
     fn write<B: Backend, G: GroupOp<B>>(
         &self,
         location: &G,

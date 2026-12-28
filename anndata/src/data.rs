@@ -191,6 +191,14 @@ impl Element for Data {
 }
 
 impl Writable for Data {
+    fn check(&self) -> Result<()> {
+        match self {
+            Data::ArrayData(data) => data.check(),
+            Data::Scalar(data) => data.check(),
+            Data::Mapping(data) => data.check(),
+        }
+    }
+
     fn write<B: Backend, G: GroupOp<B>>(
         &self,
         location: &G,

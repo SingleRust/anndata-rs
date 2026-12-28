@@ -59,6 +59,7 @@ impl<B: Backend> InnerElemCollection<B> {
     pub fn add_data(&mut self, key: &str, data: Data) -> Result<()> {
         match self.get_mut(key) {
             None => {
+                data.check()?;
                 let container = data.write(&self.container, key)?;
                 self.insert(key.to_string(), container.try_into()?);
             }
@@ -68,7 +69,10 @@ impl<B: Backend> InnerElemCollection<B> {
     }
 
     pub fn remove_data(&mut self, key: &str) -> Result<()> {
-        self.remove(key).map(|x| x.clear()).transpose()?;
+        if let Some(elem) = self.get(key) {
+            elem.clear()?;
+            self.remove(key);
+        }
         Ok(())
     }
 }
@@ -442,8 +446,9 @@ impl<B: Backend> InnerAxisArrays<B> {
     }
 
     pub fn add_data<D: Into<ArrayData>>(&mut self, key: &str, data: D) -> Result<()> {
-        // Check if the data is compatible with the current size
         let data = data.into();
+        data.check()?;
+        // Check if the data is compatible with the current size
         let shape = data.shape();
         let is_df = matches!(data, ArrayData::DataFrame(_));
         match self.axis {
@@ -511,7 +516,10 @@ impl<B: Backend> InnerAxisArrays<B> {
     }
 
     pub fn remove_data(&mut self, key: &str) -> Result<()> {
-        self.remove(key).map(|x| x.clear()).transpose()?;
+        if let Some(elem) = self.get(key) {
+            elem.clear()?;
+            self.remove(key);
+        }
         Ok(())
     }
 

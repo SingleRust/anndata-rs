@@ -58,6 +58,7 @@ pub struct ZarrStore {
     inner: Arc<dyn ReadableWritableListableStorageTraits>,
     path: PathBuf,
     remote: Option<Arc<RemoteStore>>,
+    read_only: bool,
 }
 
 impl Deref for ZarrStore {
@@ -121,6 +122,7 @@ impl Backend for Zarr {
     fn open<P: AsRef<Path>>(path: P) -> Result<Self::Store> {
         let mut store = ZarrStore::open_existing(path)?;
         store.inner = Arc::new(ReadOnly(store.inner));
+        store.read_only = true;
         Ok(store)
     }
 
@@ -226,6 +228,7 @@ impl ZarrStore {
             inner,
             path,
             remote,
+            read_only: false,
         })
     }
 }
@@ -261,6 +264,10 @@ impl StoreOp<Zarr> for ZarrStore {
         let is_found = self.remote.is_none() || self.exists("")?;
         ensure!(is_found, "no zarr store at {}", self.path.display());
         Ok(())
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.read_only
     }
 }
 

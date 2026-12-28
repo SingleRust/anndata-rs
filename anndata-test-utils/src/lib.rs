@@ -8,7 +8,7 @@ use anndata::backend::{
     get_default_write_config, set_default_write_config,
 };
 use anndata::concat::{JoinType, concat};
-use anndata::data::{DataFrameIndex, DynIndSparseMatrix, DynSparseMatrix, SelectInfoElem};
+use anndata::data::{DataFrameIndex, DynIndSparseMatrix, DynSparseMatrix, Mapping, SelectInfoElem};
 use anndata::{
     AnnData, AnnDataOp, AnnDataSet, ArrayData, ArrayElemOp, AxisArraysOp, Backend, Data,
     DataFrameElem, ElemCollectionOp, data::CsrNonCanonical,
@@ -18,6 +18,7 @@ use ndarray::{Array, Array2, array};
 use ndarray_rand::RandomExt;
 use ndarray_rand::rand_distr::Uniform;
 use polars::df;
+use polars::prelude::{DataFrame, IntoLazy, NULL, lit};
 use proptest::prelude::*;
 use sprs::{CsMatI, TriMatI};
 use std::collections::HashMap;
@@ -907,6 +908,125 @@ pub fn test_concat_small<B: Backend>() {
         let out = join("out3", &adatas, JoinType::Inner);
         assert_eq!(read(&out).dim(), (3, 0));
         assert_eq!((out.n_obs().unwrap(), out.n_vars().unwrap()), (3, 0));
+    });
+}
+
+/// A change that is refused must not change or delete anything.
+#[allow(clippy::missing_panics_doc)]
+pub fn test_refused_changes<B: Backend>() {
+    with_tmp_dir(|dir| {
+        let path = dir.join("test");
+        let x = array![[1, 2], [3, 4], [5, 6]];
+        let table = df!("a" => [1, 2, 3], "b" => ["x", "y", "z"]).unwrap();
+        let names = |start: &str| {
+            (0..3)
+                .map(|i| format!("{start}{i}"))
+                .collect::<DataFrameIndex>()
+        };
+        let adata = AnnData::<B>::new(&path).unwrap();
+        adata.set_x(&x).unwrap();
+        adata.set_obs_names(names("c")).unwrap();
+        adata.set_obs(table.clone()).unwrap();
+        for name in ["x", "table"] {
+            adata.obsm().unwrap().add(name, table.clone()).unwrap();
+            adata.uns().unwrap().add(name, table.clone()).unwrap();
+        }
+        adata.obsm().unwrap().add("x", &x).unwrap();
+        adata.close().unwrap();
+
+        let check = |adata: &AnnData<B>| {
+            assert_eq!(
+                adata.x().unwrap().read::<Array2<i32>>().unwrap().unwrap(),
+                x
+            );
+            assert_eq!(adata.obs_names().unwrap(), names("c"));
+            assert_eq!(adata.read_obs().unwrap(), table);
+            let (obsm, uns) = (adata.obsm().unwrap(), adata.uns().unwrap());
+            for keys in [obsm.keys().unwrap(), uns.keys().unwrap()] {
+                assert_eq!(keys.into_iter().sorted().collect_vec(), ["table", "x"]);
+            }
+            assert_eq!(obsm.get_item::<Array2<i32>>("x").unwrap().unwrap(), x);
+            assert_eq!(obsm.get_item::<DataFrame>("table").unwrap().unwrap(), table);
+            assert_eq!(uns.get_item::<DataFrame>("table").unwrap().unwrap(), table);
+        };
+
+        let adata = AnnData::<B>::open(B::open(&path).unwrap()).unwrap();
+        let (obsm, uns) = (adata.obsm().unwrap(), adata.uns().unwrap());
+        let rows = [(0..1).into(), SelectInfoElem::full()];
+        let results = [
+            adata.set_x(&x + 1),
+            adata.set_x_from_iter(std::iter::once(&x + 1)),
+            adata.del_x(),
+            adata.set_obs(df!("c" => [1, 2, 3]).unwrap()),
+            adata.set_obs_names(names("d")),
+            adata.del_obs(),
+            obsm.add("x", &x + 1),
+            obsm.add_iter("x", std::iter::once(&x + 1)),
+            obsm.add("new", &x),
+            obsm.remove("x"),
+            adata.del_obsm(),
+            uns.add("x", 1),
+            uns.remove("x"),
+            adata.subset(rows),
+        ];
+        for (i, result) in results.into_iter().enumerate() {
+            assert!(result.is_err(), "change {i}");
+        }
+        check(&adata);
+        adata.close().unwrap();
+
+        // Types that can't be stored
+        let bad = df!("b" => [1, 2, 3], "c" => [None::<i32>; 3]).unwrap();
+        let bad = bad
+            .lazy()
+            .with_column(lit(NULL).alias("c"))
+            .collect()
+            .unwrap();
+        let adata = AnnData::<B>::open(B::open_rw(&path).unwrap()).unwrap();
+        let (obsm, uns) = (adata.obsm().unwrap(), adata.uns().unwrap());
+        let nested = Mapping::from(HashMap::from([("a".to_owned(), Data::from(bad.clone()))]));
+        assert!(adata.set_obs(bad.clone()).is_err());
+        for name in ["table", "new"] {
+            assert!(obsm.add(name, bad.clone()).is_err());
+            assert!(uns.add(name, bad.clone()).is_err());
+            assert!(uns.add(name, nested.clone()).is_err());
+        }
+        check(&adata);
+        adata.close().unwrap();
+        check(&AnnData::<B>::open(B::open(&path).unwrap()).unwrap());
+    });
+}
+
+/// Columns can have the name that the row names are stored under.
+#[allow(clippy::missing_panics_doc)]
+pub fn test_index_column<B: Backend>() {
+    with_tmp_dir(|dir| {
+        let path = dir.join("test");
+        let names: DataFrameIndex = ["x", "y"].into_iter().map(String::from).collect();
+        let tables = [
+            df!("a" => [1, 2]).unwrap(),
+            df!("index" => [3, 4], "a" => [1, 2]).unwrap(),
+            df!("_index" => [5, 6]).unwrap(),
+            df!("_index" => [5, 6], "index" => ["3", "4"]).unwrap(),
+        ];
+        for (first, second) in tables.iter().cartesian_product(&tables) {
+            let adata = AnnData::<B>::new(&path).unwrap();
+            // Writes a placeholder for `obs`
+            adata.set_x(array![[1], [2]]).unwrap();
+            for table in [first, second] {
+                adata.set_obs(table.clone()).unwrap();
+                adata.set_obs_names(names.clone()).unwrap();
+                adata.obsm().unwrap().add("a", table.clone()).unwrap();
+                adata.uns().unwrap().add("a", table.clone()).unwrap();
+            }
+            adata.close().unwrap();
+            let adata = AnnData::<B>::open(B::open(&path).unwrap()).unwrap();
+            assert_eq!(adata.obs_names().unwrap(), names);
+            assert_eq!(&adata.read_obs().unwrap(), second);
+            let obsm: DataFrame = adata.obsm().unwrap().get_item("a").unwrap().unwrap();
+            let uns: DataFrame = adata.uns().unwrap().get_item("a").unwrap().unwrap();
+            assert_eq!((&obsm, &uns), (second, second));
+        }
     });
 }
 

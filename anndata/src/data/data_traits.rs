@@ -90,6 +90,15 @@ pub trait Readable: Element {
 
 /// Write data to a backend
 pub trait Writable: Element {
+    /// Whether the data can be written. Called before existing data is deleted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the data has parts of unsupported types.
+    fn check(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Write the data as `name` in `location`.
     ///
     /// # Errors
@@ -125,6 +134,10 @@ impl<T> Writable for &T
 where
     T: Writable,
 {
+    fn check(&self) -> Result<()> {
+        (*self).check()
+    }
+
     fn write<B: Backend, G: GroupOp<B>>(
         &self,
         location: &G,

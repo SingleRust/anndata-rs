@@ -1,8 +1,11 @@
+mod remote;
+
 use anndata::{
     backend::*,
     data::{DynArray, DynCowArray, SelectInfoBounds, SelectInfoElem, SelectInfoElemBounds, Shape},
 };
 
+use crate::remote::RemoteStore;
 use anndata::data::utils::to_usize;
 use anyhow::{Context, Result, bail};
 use ndarray::{Array, ArrayView, Axis, CowArray, Dimension, IxDyn};
@@ -34,21 +37,21 @@ use zarrs::{
     },
     storage::{StoreKey, StorePrefix},
 };
-use zarrs_object_store::AsyncObjectStore;
-use zarrs_storage::storage_adapter::async_to_sync::{
-    AsyncToSyncBlockOn, AsyncToSyncStorageAdapter,
-};
+use zarrs_storage::storage_adapter::async_to_sync::AsyncToSyncBlockOn;
 
 /// The Zarr backend.
 ///
 /// - Paths: local, `s3://`, `https://`.
 /// - S3 and Azure settings: `AWS_*` and `AZURE_*` environment variables.
+/// - Remote stores keep loaded parts for up to a minute, and can miss changes by other
+///   programs for that long.
 pub struct Zarr;
 
 #[derive(Clone)]
 pub struct ZarrStore {
     inner: Arc<dyn ReadableWritableListableStorageTraits>,
     path: PathBuf,
+    remote: Option<Arc<RemoteStore>>,
 }
 
 impl Deref for ZarrStore {
@@ -158,19 +161,24 @@ impl ZarrStore {
     /// Open a local directory or a remote (`s3://`, `http(s)://`) store.
     fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
+        let mut remote = None;
         let inner: Arc<dyn ReadableWritableListableStorageTraits> = if is_remote(path) {
             let url = Url::parse(path.to_str().context("Invalid path")?)?;
             let (store, prefix) = object_store::parse_url_opts(&url, remote_options())?;
             let rooted_store: Arc<dyn ObjectStore> =
                 Arc::new(object_store::prefix::PrefixStore::new(store, prefix));
-            let async_store = Arc::new(AsyncObjectStore::new(rooted_store));
-            Arc::new(AsyncToSyncStorageAdapter::new(async_store, TokioBlockOn))
+            let scheme = object_store::ObjectStoreScheme::parse(&url)?.0;
+            let can_list = scheme != object_store::ObjectStoreScheme::Http;
+            let store = Arc::new(RemoteStore::new(rooted_store, can_list));
+            remote = Some(store.clone());
+            store
         } else {
             Arc::new(FilesystemStore::new(path)?)
         };
         Ok(Self {
             inner,
             path: path.to_path_buf(),
+            remote,
         })
     }
 }
@@ -350,6 +358,13 @@ impl GroupOp<Zarr> for ZarrGroup {
         let path = self.child_path(name)?.as_str().try_into()?;
         Ok(zarrs::node::node_exists(&self.store.inner, &path)?)
     }
+
+    fn prepare_select<S: AsRef<SelectInfoElem>>(&self, selection: &[S]) -> Result<()> {
+        match &self.store.remote {
+            Some(remote) => self.load_selection(remote, selection),
+            None => Ok(()),
+        }
+    }
 }
 
 impl AttributeOp<Zarr> for ZarrGroup {
@@ -496,6 +511,12 @@ impl DatasetOp<Zarr> for ZarrDataset {
                 let arr = retrieve(&dataset.dataset.subset_all())?.into_dimensionality::<D>()?;
                 select(arr.view(), selection)
             }
+        }
+
+        if let Some(remote) = &self.store.remote
+            && let Some(array) = self.read_remote(remote, selection)?
+        {
+            return Ok(array);
         }
 
         let array: DynArray = match T::DTYPE {

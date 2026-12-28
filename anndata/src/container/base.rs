@@ -521,10 +521,23 @@ impl<B: Backend> InnerArrayElem<B> {
         Ok(())
     }
 
+    fn prepare_select<S>(&self, selection: &[S]) -> Result<()>
+    where
+        S: AsRef<SelectInfoElem>,
+    {
+        match &self.container {
+            DataContainer::Group(group) if self.element.is_none() => {
+                group.prepare_select(selection)
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn select<S>(&mut self, selection: &[S]) -> Result<ArrayData>
     where
         S: AsRef<SelectInfoElem>,
     {
+        self.prepare_select(selection)?;
         let ndim = self.shape().ndim();
         if selection.iter().take(ndim).all(|x| x.as_ref().is_full()) {
             self.data()
@@ -557,6 +570,7 @@ impl<B: Backend> InnerArrayElem<B> {
         ArrayData: ArrayConvert<D>,
         S: AsRef<SelectInfoElem>,
     {
+        self.prepare_select(selection)?;
         let ndim = self.shape().ndim();
         let full = selection.iter().take(ndim).all(|x| x.as_ref().is_full());
         match (self.element.as_ref(), full) {
@@ -571,6 +585,7 @@ impl<B: Backend> InnerArrayElem<B> {
     where
         S: AsRef<SelectInfoElem>,
     {
+        self.prepare_select(selection)?;
         let data = match self.element.as_ref() {
             Some(data) => data.try_select(selection)?,
             None => ArrayData::read_select(&self.container, selection)?,

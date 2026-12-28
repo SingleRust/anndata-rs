@@ -122,7 +122,12 @@ fn serve(stream: TcpStream, objects: Objects) -> Option<()> {
                 (Some(x), None) => (200, x.clone()),
                 (Some(x), Some(range)) => {
                     let (a, b) = range.strip_prefix("bytes=")?.split_once('-')?;
-                    let (a, b): (usize, usize) = (a.parse().ok()?, b.parse().ok()?);
+                    let last = x.len() - 1;
+                    let (a, b): (usize, usize) = if a.is_empty() {
+                        (x.len().saturating_sub(b.parse().ok()?), last)
+                    } else {
+                        (a.parse().ok()?, last.min(b.parse().ok()?))
+                    };
                     extra = format!("Content-Range: bytes {a}-{b}/{}\r\n", x.len());
                     (206, x[a..=b].to_vec())
                 }

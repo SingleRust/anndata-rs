@@ -249,6 +249,16 @@ pub trait GroupOp<B: Backend + ?Sized> {
     /// Returns an error if the backend fails to check for `name`.
     fn exists(&self, name: &str) -> Result<bool>;
 
+    /// Called before a selection of an array in this group is read.
+    /// Remote stores can load its parts together.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the selection is invalid or cannot be loaded.
+    fn prepare_select<S: AsRef<SelectInfoElem>>(&self, _selection: &[S]) -> Result<()> {
+        Ok(())
+    }
+
     /// Create a dataset named `name` and write `arr` to it.
     ///
     /// # Errors

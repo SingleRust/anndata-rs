@@ -12,8 +12,7 @@ use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use polars::{
     datatypes::PlSmallStr,
     frame::DataFrame,
-    lazy::frame::IntoLazy,
-    prelude::{Column, IntoColumn, UnionArgs, concat},
+    prelude::{Column, IntoColumn},
 };
 use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use smallvec::SmallVec;
@@ -783,41 +782,39 @@ impl<B: Backend> StackedDataFrame<B> {
     where
         S: AsRef<SelectInfoElem>,
     {
-        let (indices, mapping) = self.index.split_select(selection[0].as_ref());
-        let dfs = self
+        let shape = (self.height(), self.width()).into();
+        let bounds = SelectInfoBounds::new(&selection, &shape)?;
+        let names: Vec<_> = bounds.as_ref()[1]
+            .iter()
+            .map(|i| &self.column_names[i])
+            .collect();
+        let full = SelectInfoElem::full();
+        let rows = selection.first().map_or(&full, AsRef::as_ref);
+        let (parts, mapping) = self.index.split_select(rows);
+        let select_part = |(i, el): (usize, &DataFrameElem<B>)| {
+            let rows = parts.get(&i)?.clone();
+            let select = || {
+                let mut el = el.inner()?;
+                let df = el.data()?;
+                // Files can have more columns, in another order.
+                let columns = names
+                    .iter()
+                    .map(|name| df.try_get_column_index(name))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Selectable::try_select(df, &[rows, columns.into()])
+            };
+            Some(select())
+        };
+        let mut df = self
             .elems
             .iter()
             .enumerate()
-            .filter_map(|(i, el)| {
-                indices.get(&i).and_then(|idx| {
-                    let select: SmallVec<[_; 3]> = std::iter::once(idx)
-                        .chain(selection[1..].iter().map(AsRef::as_ref))
-                        .collect();
-                    el.lock()
-                        .as_mut()
-                        .map(|x| x.select(select.as_slice()).map(IntoLazy::lazy))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let df = concat(
-            &dfs,
-            UnionArgs {
-                parallel: true,
-                rechunk: true,
-                ..Default::default()
-            },
-        )?
-        .collect()?;
-        if let Some(m) = mapping {
-            let select: SmallVec<[SelectInfoElem; 3]> = std::iter::once(m.into())
-                .chain(std::iter::repeat_n(
-                    (..).into(),
-                    selection.as_ref().len() - 1,
-                ))
-                .collect();
-            Selectable::try_select(&df, select.as_slice())
-        } else {
-            Ok(df)
+            .filter_map(select_part)
+            .process_results(|dfs| <DataFrame as Stackable>::vstack(dfs))??;
+        df.rechunk_mut_par();
+        match mapping {
+            Some(m) => Selectable::select_axis(&df, 0, SelectInfoElem::from(reverse_mapping(m))),
+            None => Ok(df),
         }
     }
 

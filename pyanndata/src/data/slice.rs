@@ -57,12 +57,23 @@ pub fn to_select_info(ob: &Bound<'_, PyAny>, shape: &Shape) -> PyResult<SelectIn
 pub fn to_select_elem(ob: &Bound<'_, PyAny>, length: usize) -> PyResult<SelectInfoElem> {
     let select = if let Ok(slice) = ob.cast::<pyo3::types::PySlice>() {
         let s = slice.indices(length.try_into()?)?;
-        ndarray::Slice {
-            start: s.start,
-            end: Some(s.stop),
-            step: s.step,
+        match s.slicelength.cast_signed() {
+            0 => SelectInfoElem::empty(),
+            // Like in `ndarray`, the range has the selected rows, and a negative step
+            // goes through it from the end.
+            n if s.step < 0 => ndarray::Slice {
+                start: s.start + (n - 1) * s.step,
+                end: Some(s.start + 1),
+                step: s.step,
+            }
+            .into(),
+            _ => ndarray::Slice {
+                start: s.start,
+                end: Some(s.stop),
+                step: s.step,
+            }
+            .into(),
         }
-        .into()
     } else if is_none_slice(ob)? {
         SelectInfoElem::full()
     } else if ob.is_instance_of::<pyo3::types::PyInt>() {

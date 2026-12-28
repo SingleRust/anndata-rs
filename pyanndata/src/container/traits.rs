@@ -182,7 +182,7 @@ impl<B: Backend> DataFrameElemTrait for DataFrameElem<B> {
             .into_pyobject(py)?)
         } else {
             let mut inner = self.inner()?;
-            let shape = [inner.width(), inner.height()].as_slice().into();
+            let shape = (inner.height(), inner.width()).into();
             let slice = to_select_info(subscript, &shape)?;
             let df = inner.select(slice.as_ref())?;
             Ok(PyDataFrame(df).into_pyobject(py)?)
@@ -211,9 +211,7 @@ impl<B: Backend> DataFrameElemTrait for StackedDataFrame<B> {
         if let Ok(key) = subscript.extract::<&str>() {
             Ok(PySeries(self.column(key)?.clone().take_materialized_series()).into_pyobject(py)?)
         } else {
-            let width = self.width();
-            let height = self.height();
-            let shape = [width, height].as_slice().into();
+            let shape = (self.height(), self.width()).into();
             let slice = to_select_info(subscript, &shape)?;
             let df = self.select(slice.as_ref())?;
             Ok(PyDataFrame(df).into_pyobject(py)?)

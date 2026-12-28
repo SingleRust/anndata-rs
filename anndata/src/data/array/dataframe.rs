@@ -76,7 +76,7 @@ impl Writable for DataFrame {
                 }
             }
             let n = self.height();
-            if n != 0 && n != container.as_group()?.open_dataset(&index_name)?.shape()[0] {
+            if n != 0 && n != index_len(&container, &index_name)? {
                 DataFrameIndex::from(self.height()).overwrite(&mut container)?;
             }
         } else {
@@ -177,7 +177,7 @@ impl ReadableArray for DataFrame {
     fn get_shape<B: Backend>(container: &DataContainer<B>) -> Result<Shape> {
         let group = container.as_group()?;
         let index: String = group.get_attr("_index")?;
-        let nrows = group.open_dataset(&index)?.shape()[0];
+        let nrows = index_len(container, &index)?;
         let columns: Vec<String> = container.get_attr("column-order")?;
         Ok((nrows, columns.len()).into())
     }
@@ -195,10 +195,7 @@ impl ReadableArray for DataFrame {
             .iter()
             .map(|i| {
                 let name = &columns[i];
-                let series = container
-                    .as_group()?
-                    .open_dataset(name)
-                    .map(DataContainer::Dataset)
+                let series = DataContainer::<B>::open(container.as_group()?, name)
                     .map_err(anyhow::Error::from)
                     .and_then(|x| read_series::<B>(&x))
                     .with_context(|| format!("Failed to read series: {name}"))?;
@@ -268,15 +265,26 @@ impl DataFrameIndex {
 
     pub(crate) fn read<B: Backend>(container: &DataContainer<B>) -> Result<Self> {
         let index_name: String = container.get_attr("_index")?;
-        let dataset = container.as_group()?.open_dataset(&index_name)?;
+        let (dataset, mask) = DataContainer::<B>::open_values(container.as_group()?, &index_name)?;
         match dataset
             .get_attr::<String>("index_type")
             .as_ref()
             .map_or("list", |x| x.as_str())
         {
             "list" => {
-                let data = dataset.read_array()?;
-                let mut index: DataFrameIndex = data.to_vec().into();
+                let names: Array1<String> = dataset.read_array()?;
+                let mut names = names.to_vec();
+                if let Some(mask) = mask {
+                    let mask: Array1<bool> = mask.read_array()?;
+                    ensure!(mask.len() == names.len(), "invalid mask of '{index_name}'");
+                    if mask.iter().any(|x| *x) {
+                        warn!("Some names in '{index_name}' are missing, they are read as 'nan'");
+                    }
+                    for (name, _) in names.iter_mut().zip(&mask).filter(|x| *x.1) {
+                        "nan".clone_into(name);
+                    }
+                }
+                let mut index: DataFrameIndex = names.into();
                 index.index_name = index_name;
                 Ok(index)
             }
@@ -383,6 +391,11 @@ where
 // Helper functions
 //-----------------------------------------------------------------------------
 
+fn index_len<B: Backend>(container: &DataContainer<B>, name: &str) -> Result<usize> {
+    let (index, _) = DataContainer::<B>::open_values(container.as_group()?, name)?;
+    Ok(index.shape()[0])
+}
+
 fn write_column<B: Backend, G: GroupOp<B>>(
     series: &Column,
     location: &G,
@@ -438,7 +451,8 @@ fn read_series<B: Backend>(container: &DataContainer<B>) -> Result<Series> {
     let ty = container.encoding_type()?;
     match ty {
         crate::backend::DataType::Categorical => {
-            let categories = container.as_group()?.open_dataset("categories")?;
+            let (categories, _) =
+                DataContainer::<B>::open_values(container.as_group()?, "categories")?;
             let s = match categories.dtype()? {
                 ScalarType::String => CategoricalArray::read(container)?.try_into()?,
                 _ => read_cat_as_series(container)?,
@@ -457,7 +471,8 @@ fn read_cat_as_series<B: Backend>(container: &DataContainer<B>) -> Result<Series
     let group = container.as_group()?;
     let codes: Array1<i32> = group.open_dataset("codes")?.read_array_cast()?;
     let codes = codes.mapv(|x| usize::try_from(x).ok());
-    let categories = group.open_dataset("categories")?.read_dyn_array()?;
+    let (categories, _) = DataContainer::<B>::open_values(group, "categories")?;
+    let categories = categories.read_dyn_array()?;
 
     macro_rules! fun {
         ($variant:ident, $value:expr) => {

@@ -267,7 +267,8 @@ impl CategoricalArray {
     /// Read `categories` from `group` and pair them with already-read `codes` (negative = missing).
     fn read_with_codes<B: Backend>(group: &impl GroupOp<B>, codes: &ArrayD<i32>) -> Result<Self> {
         let codes = codes.mapv(|x| u32::try_from(x).ok());
-        let categories = group.open_dataset("categories")?.read_array()?;
+        let (categories, _) = DataContainer::<B>::open_values(group, "categories")?;
+        let categories = categories.read_array()?;
         Ok(CategoricalArray { codes, categories })
     }
 }

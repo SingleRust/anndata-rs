@@ -9,7 +9,7 @@ pub use memory::{MIN_HUGE_PAGES_BYTES, advise_huge_pages};
 pub(crate) use pool::run_on_elements;
 pub use pool::{PerProcess, run_isolated};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use core::fmt::{Debug, Formatter};
 use ndarray::{Array, CowArray, Dimension, Ix0, IxDyn, arr0};
 use serde::Deserialize;
@@ -603,6 +603,29 @@ impl<B: Backend> DataContainer<B> {
         }
     }
 
+    /// Open the values of the array `name`, and its mask if it can have missing values.
+    /// Python stores text from pandas 3 like this, also row names.
+    pub(crate) fn open_values<G: GroupOp<B>>(
+        group: &G,
+        name: &str,
+    ) -> Result<(B::Dataset, Option<B::Dataset>)> {
+        match Self::open(group, name)? {
+            DataContainer::Dataset(values) => Ok((values, None)),
+            container => {
+                let ty = container.encoding_type()?;
+                ensure!(
+                    ty == DataType::NullableArray,
+                    "expecting an array but found: '{ty}'"
+                );
+                let group = container.as_group()?;
+                Ok((
+                    group.open_dataset("values")?,
+                    Some(group.open_dataset("mask")?),
+                ))
+            }
+        }
+    }
+
     /// Delete the container from its store.
     ///
     /// # Errors
@@ -645,7 +668,9 @@ impl<B: Backend> DataContainer<B> {
             },
             "dataframe" => DataType::DataFrame,
             "mapping" | "dict" => DataType::Mapping,
-            "nullable-integer" | "nullable-boolean" => DataType::NullableArray,
+            "nullable-integer" | "nullable-boolean" | "nullable-string-array" => {
+                DataType::NullableArray
+            }
             ty => bail!("the anndata file contains an unsupported encoding type: '{ty}'"),
         };
         Ok(ty)

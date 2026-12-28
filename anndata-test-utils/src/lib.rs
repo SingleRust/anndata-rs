@@ -14,7 +14,7 @@ use anndata::{
     DataFrameElem, ElemCollectionOp, data::CsrNonCanonical,
 };
 use itertools::Itertools as _;
-use ndarray::{Array, Array2};
+use ndarray::{Array, Array2, array};
 use ndarray_rand::RandomExt;
 use ndarray_rand::rand_distr::Uniform;
 use polars::df;
@@ -865,6 +865,48 @@ pub fn test_concat<B: Backend>() {
             let out = AnnData::<B>::new(&output).unwrap();
             concat::<_, _, String>(&adatas, JoinType::Outer, None, None, &out).unwrap();
         });
+    });
+}
+
+/// Without names, and without shared columns.
+#[allow(clippy::missing_panics_doc)]
+pub fn test_concat_small<B: Backend>() {
+    with_tmp_dir(|dir| {
+        let create = |name: &str, x: Array2<i32>, vars: &[&str]| {
+            let adata = AnnData::<B>::new(dir.join(name)).unwrap();
+            adata.set_x(x).unwrap();
+            if !vars.is_empty() {
+                let names = vars.iter().map(ToString::to_string).collect();
+                adata.set_var_names(names).unwrap();
+            }
+            adata
+        };
+        let join = |name: &str, adatas: &[AnnData<B>], join| {
+            let out = AnnData::<B>::new(dir.join(name)).unwrap();
+            concat::<_, _, String>(adatas, join, None, None, &out).unwrap();
+            out.close().unwrap();
+            AnnData::<B>::open(B::open(dir.join(name)).unwrap()).unwrap()
+        };
+        let read = |adata: &AnnData<B>| adata.x().unwrap().read::<Array2<i32>>().unwrap().unwrap();
+
+        let adatas = [
+            create("a", array![[1, 2], [3, 4]], &[]),
+            create("b", array![[5, 6, 7]], &[]),
+        ];
+        let out = join("out1", &adatas, JoinType::Inner);
+        assert_eq!(read(&out), array![[1, 2], [3, 4], [5, 6]]);
+        assert_eq!(out.obs_names().unwrap().into_vec(), ["0", "1", "0"]);
+        assert_eq!(out.var_names().unwrap().into_vec(), ["0", "1"]);
+        let out = join("out2", &adatas, JoinType::Outer);
+        assert_eq!(read(&out), array![[1, 2, 0], [3, 4, 0], [5, 6, 7]]);
+
+        let adatas = [
+            create("c", array![[1, 2], [3, 4]], &["a", "b"]),
+            create("d", array![[5, 6]], &["c", "d"]),
+        ];
+        let out = join("out3", &adatas, JoinType::Inner);
+        assert_eq!(read(&out).dim(), (3, 0));
+        assert_eq!((out.n_obs().unwrap(), out.n_vars().unwrap()), (3, 0));
     });
 }
 

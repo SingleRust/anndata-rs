@@ -9,7 +9,7 @@ import polars as pl
 import pytest
 from scipy.sparse import csr_matrix
 
-from anndata_rs import AnnData, concat
+from anndata_rs import AnnData, concat, read
 
 # h5py needs the Blosc filter to read what the HDF5 backend writes (importing already does this)
 hdf5plugin.register()
@@ -22,6 +22,19 @@ def h5ad(dir=Path("./")):
     return str(dir / Path(str(uuid.uuid4()) + ".h5ad"))
 
 
+class AnnDataFile:
+    """A new file, closed at the end."""
+
+    def __init__(self, path):
+        self.adata = AnnData(filename=path)
+
+    def __enter__(self):
+        return self.adata
+
+    def __exit__(self, *_):
+        self.adata.close()
+
+
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_concat_same_object(tmp_path, backend):
     x = np.arange(6).reshape(3, 2)
@@ -31,6 +44,62 @@ def test_concat_same_object(tmp_path, backend):
     out = concat([first, second, first, first], file=h5ad(tmp_path), backend=backend)
     np.testing.assert_array_equal(out.X[:], np.concatenate([x, x + 10, x, x]))
     np.testing.assert_array_equal(first.X[:], x)
+
+
+@pytest.mark.parametrize("join", ["inner", "outer"])
+@pytest.mark.parametrize("source", ["memory", "a.h5ad", "a.zarr"])
+@pytest.mark.parametrize("target", [None, "b.h5ad", "b.zarr"])
+@pytest.mark.parametrize("names", ["shared", "different", "none"])
+@pytest.mark.parametrize("array", [np.array, csr_matrix])
+def test_same_as_python(tmp_path, join, source, target, names, array):
+    def create(n, start):
+        x = np.arange(1, n * 4 + 1, dtype="float32").reshape(n, 4)
+        adata = ad.AnnData(X=array(x))
+        if names != "none":
+            columns = [f"g{i + start * (names == 'different')}" for i in range(4)]
+            adata.var_names = columns
+            adata.obs_names = [f"c{i + start}" for i in range(n)]
+            adata.obs["batch"] = np.arange(n) + start
+        adata.layers["l"] = adata.X * 2
+        adata.obsm["o"] = x[:, :2]
+        return adata
+
+    inputs = [create(3, 0), create(2, 10)]
+    expected = ad.concat(inputs, join=join, fill_value=0)
+    if source != "memory":
+        for i, adata in enumerate(inputs):
+            path = tmp_path / f"{i}{source}"
+            with AnnDataFile(path) as file:
+                file.X = adata.X
+                file.layers["l"] = adata.layers["l"]
+                file.obsm["o"] = adata.obsm["o"]
+                if names != "none":
+                    file.obs = pl.DataFrame({"batch": adata.obs["batch"].to_numpy()})
+                    file.obs_names = list(adata.obs_names)
+                    file.var_names = list(adata.var_names)
+        inputs = [read(tmp_path / f"{i}{source}", backed="r") for i in range(2)]
+
+    out = concat(inputs, join=join, file=target and tmp_path / target)
+    if target:
+        out.close()
+        # With Python, unless its zarr is too old
+        out = read(tmp_path / target, backed=None)
+    assert out.shape == expected.shape
+    assert list(out.obs_names) == list(expected.obs_names)
+    # Python sorts them for `outer`
+    assert sorted(out.var_names) == sorted(expected.var_names)
+    expected = expected[:, list(out.var_names)]
+    assert list(out.obs.columns) == list(expected.obs.columns)
+    for column in expected.obs:
+        assert out.obs[column].to_list() == expected.obs[column].to_list()
+    for found, wanted in [
+        (out.X, expected.X),
+        (out.layers["l"], expected.layers["l"]),
+        (out.obsm["o"], expected.obsm["o"]),
+    ]:
+        found = found if isinstance(found, np.ndarray) else found.toarray()
+        wanted = wanted if isinstance(wanted, np.ndarray) else wanted.toarray()
+        np.testing.assert_array_equal(found, wanted)
 
 
 @pytest.mark.parametrize("backend", BACKENDS)

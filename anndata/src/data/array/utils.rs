@@ -105,6 +105,11 @@ impl<B: Backend, T: BackendData> ExtendableDataset<B, T> {
             return self.write(axis, data);
         }
         if data.is_empty() {
+            // Rows without columns count, no rows can still set the number of columns.
+            if data.len_of(Axis(0)) > 0 || self.pending.is_none() {
+                self.flush()?;
+                self.write(axis, data)?;
+            }
             return Ok(());
         }
         let rows = self.rows_per_write(&data);
@@ -147,30 +152,30 @@ impl<B: Backend, T: BackendData> ExtendableDataset<B, T> {
     }
 
     fn write(&mut self, axis: usize, data: ArrayViewD<'_, T>) -> Result<()> {
+        let (new_size, slice): (Vec<usize>, SmallVec<[SelectInfoElem; 3]>) = self
+            .size
+            .as_ref()
+            .iter()
+            .zip(data.shape())
+            .enumerate()
+            .map(|(i, (x, y))| {
+                if i == axis {
+                    let s = *x + *y;
+                    Ok((s, (*x..s).into()))
+                } else if x == y || self.size.as_ref()[axis] == 0 {
+                    Ok((*y, (0..*y).into()))
+                } else {
+                    bail!("Cannot concatenate arrays of different shapes");
+                }
+            })
+            .process_results(|x| x.unzip())?;
+        let new_size = new_size.into();
+        self.check_or_grow(&new_size, 10000)?;
         if !data.is_empty() {
-            let (new_size, slice): (Vec<usize>, SmallVec<[SelectInfoElem; 3]>) = self
-                .size
-                .as_ref()
-                .iter()
-                .zip(data.shape())
-                .enumerate()
-                .map(|(i, (x, y))| {
-                    if i == axis {
-                        let s = *x + *y;
-                        Ok((s, (*x..s).into()))
-                    } else if x == y || *x == 0 {
-                        Ok((*y, (0..*y).into()))
-                    } else {
-                        bail!("Cannot concatenate arrays of different shapes");
-                    }
-                })
-                .process_results(|x| x.unzip())?;
-            let new_size = new_size.into();
-            self.check_or_grow(&new_size, 10000)?;
             self.dataset
                 .write_array_slice(data.into(), slice.as_ref())?;
-            self.size = new_size;
         }
+        self.size = new_size;
         Ok(())
     }
 
@@ -426,7 +431,8 @@ pub(crate) fn alloc_block_size_with_shape(shape: &Shape, total: usize) -> Shape 
     let mut visit_order: Vec<_> = (0..n).collect();
     visit_order.sort_by_key(|&i| shape[i]);
     for i in visit_order {
-        let s = shape[i];
+        // Empty for now, or without columns
+        let s = shape[i].max(1);
         if s < bs {
             block_size[i] = s;
             n -= 1;

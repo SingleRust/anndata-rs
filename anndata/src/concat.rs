@@ -52,7 +52,7 @@ pub fn concat<A: AnnDataOp, O: AnnDataOp, S: ToString>(
     // Concatenate var_names
     let common_vars = adatas
         .iter1()
-        .map(|x| anyhow::Ok(x.var_names()?.into_iter().collect::<IndexSet<_>>()));
+        .map(|x| anyhow::Ok(var_names(x)?.into_iter().collect::<IndexSet<_>>()));
     let common_vars: IndexSet<String> = match join {
         JoinType::Inner => common_vars.reduce(|a, b| Ok(a?.intersection(&b?).cloned().collect())),
         JoinType::Outer => common_vars.reduce(|a, b| Ok(a?.union(&b?).cloned().collect())),
@@ -70,6 +70,15 @@ pub fn concat<A: AnnDataOp, O: AnnDataOp, S: ToString>(
     Ok(())
 }
 
+/// Without names, rows and columns are numbered, like in Python.
+fn numbers_if_empty(names: DataFrameIndex, n: usize) -> DataFrameIndex {
+    if names.is_empty() { n.into() } else { names }
+}
+
+fn var_names<A: AnnDataOp>(adata: &A) -> Result<DataFrameIndex> {
+    Ok(numbers_if_empty(adata.var_names()?, adata.n_vars()?))
+}
+
 fn concat_vars<A: AnnDataOp, O: AnnDataOp>(
     out: &O,
     adatas: &mitsein::NonEmpty<[A]>,
@@ -79,7 +88,7 @@ fn concat_vars<A: AnnDataOp, O: AnnDataOp>(
         .iter1()
         .map(|adata| {
             let var = adata.read_var()?;
-            let var_names = adata.var_names()?;
+            let var_names = var_names(adata)?;
             // Creating the series
             let columns: Vec<_> = var
                 .columns()
@@ -106,7 +115,7 @@ fn concat_obs<A: AnnDataOp, O: AnnDataOp, S: ToString>(
 ) -> Result<()> {
     let obs_names = adatas
         .iter()
-        .map(AnnDataOp::obs_names)
+        .map(|x| anyhow::Ok(numbers_if_empty(x.obs_names()?, x.n_obs()?)))
         .flatten_ok()
         .try_collect()?;
     out.set_obs_names(obs_names)?;
@@ -425,7 +434,7 @@ fn align_vars<'a, A: AnnDataOp>(
     get: impl Fn(&A) -> Result<Option<ArrayData>> + 'a,
 ) -> impl Iterator<Item = Result<ArrayData>> + 'a {
     adatas.iter().map(move |adata| {
-        let var_names = adata.var_names()?;
+        let var_names = var_names(adata)?;
         let arr = get(adata)?.context("array disappeared during concatenation")?;
         index_array(
             arr,

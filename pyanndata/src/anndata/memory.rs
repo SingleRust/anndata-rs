@@ -235,6 +235,7 @@ impl<'py> AnnDataOp for PyAnnData<'py> {
     }
 
     fn set_obs_names(&self, index: DataFrameIndex) -> Result<()> {
+        self.set_n_obs(index.len())?;
         if self.getattr("obs")?.getattr("empty")?.is_truthy()? {
             let py = self.py();
             let df = py.import("pandas")?.call_method(
@@ -249,6 +250,7 @@ impl<'py> AnnDataOp for PyAnnData<'py> {
         Ok(())
     }
     fn set_var_names(&self, index: DataFrameIndex) -> Result<()> {
+        self.set_n_vars(index.len())?;
         if self.getattr("var")?.getattr("empty")?.is_truthy()? {
             let py = self.py();
             let df = py.import("pandas")?.call_method(
@@ -468,9 +470,11 @@ where
 
 /// Snapshot of the items of a Python mapping.
 fn mapping_items<'py>(mapping: &Bound<'py, PyAny>) -> Result<Vec<(String, Bound<'py, PyAny>)>> {
+    // `layers[None]` is `X` since anndata 0.13
     let keys: Vec<String> = mapping
         .call_method0("keys")?
         .try_iter()?
+        .filter(|k| !k.as_ref().is_ok_and(PyAnyMethods::is_none))
         .map(|k| k?.extract())
         .collect::<PyResult<_>>()?;
     keys.into_iter()

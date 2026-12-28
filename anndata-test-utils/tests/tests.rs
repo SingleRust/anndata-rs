@@ -371,6 +371,12 @@ fn test_split_sparse() {
 }
 
 #[test]
+fn test_concat_small() {
+    utils::test_concat_small::<H5>();
+    utils::test_concat_small::<Zarr>();
+}
+
+#[test]
 fn test_take_x() {
     utils::test_take_x::<H5>();
     utils::test_take_x::<Zarr>();

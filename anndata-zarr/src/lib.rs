@@ -16,7 +16,10 @@ use std::{
     ops::Deref,
     path::{Path, PathBuf},
 };
-use std::{sync::Arc, vec};
+use std::{
+    sync::{Arc, Mutex},
+    vec,
+};
 use url::Url;
 use zarrs::array::{
     ZARR_NAN_F32, ZARR_NAN_F64,
@@ -49,6 +52,7 @@ pub struct Zarr;
 
 #[derive(Clone)]
 pub struct ZarrStore {
+    changes: Arc<Mutex<edit::Changes>>,
     inner: Arc<dyn ReadableWritableListableStorageTraits>,
     path: PathBuf,
     remote: Option<Arc<RemoteStore>>,
@@ -101,6 +105,7 @@ impl Backend for Zarr {
         zarrs::group::GroupBuilder::new()
             .build(store.inner.clone(), "/")?
             .store_metadata()?;
+        store.reset_changes();
         Ok(store)
     }
 
@@ -176,6 +181,7 @@ impl ZarrStore {
             Arc::new(FilesystemStore::new(path)?)
         };
         Ok(Self {
+            changes: Arc::default(),
             inner,
             path: path.to_path_buf(),
             remote,
@@ -209,11 +215,8 @@ impl GroupOp<Zarr> for ZarrStore {
 
     /// Create a new group.
     fn new_group(&self, name: &str) -> Result<<Zarr as Backend>::Group> {
-        let path = canoincalize_path(name);
-        let group = zarrs::group::GroupBuilder::new().build(self.inner.clone(), &path)?;
-        group.store_metadata()?;
         Ok(ZarrGroup {
-            group,
+            group: self.create_group(&canoincalize_path(name))?,
             store: self.clone(),
         })
     }
@@ -258,6 +261,7 @@ impl GroupOp<Zarr> for ZarrStore {
 
     /// Delete a group or dataset.
     fn delete(&self, name: &str) -> Result<()> {
+        self.prepare_change(edit::parent(name))?;
         self.inner.erase_prefix(&str_to_prefix(name)?)?;
         Ok(())
     }
@@ -299,11 +303,8 @@ impl GroupOp<Zarr> for ZarrGroup {
 
     /// Create a new group.
     fn new_group(&self, name: &str) -> Result<<Zarr as Backend>::Group> {
-        let group = zarrs::group::GroupBuilder::new()
-            .build(self.store.inner.clone(), &self.child_path(name)?)?;
-        group.store_metadata()?;
         Ok(ZarrGroup {
-            group,
+            group: self.store.create_group(&self.child_path(name)?)?,
             store: self.store.clone(),
         })
     }
@@ -349,6 +350,7 @@ impl GroupOp<Zarr> for ZarrGroup {
     /// Delete a group or dataset.
     fn delete(&self, name: &str) -> Result<()> {
         let path = format!("{}/{}", self.group.path().as_str(), name);
+        self.store.prepare_change(self.group.path().as_str())?;
         self.store.erase_prefix(&str_to_prefix(&path)?)?;
         Ok(())
     }
@@ -380,6 +382,9 @@ impl AttributeOp<Zarr> for ZarrGroup {
 
     /// Write an attribute at a given location.
     fn new_json_attr(&mut self, name: &str, value: &Value) -> Result<()> {
+        self.store.prepare_change(self.group.path().as_str())?;
+        // Could be from before a change
+        self.group.set_consolidated_metadata(None);
         self.group
             .attributes_mut()
             .insert(name.to_string(), value.clone());
@@ -410,6 +415,8 @@ impl AttributeOp<Zarr> for ZarrDataset {
 
     /// Write an attribute at a given location.
     fn new_json_attr(&mut self, name: &str, value: &Value) -> Result<()> {
+        self.store
+            .prepare_change(edit::parent(self.dataset.path().as_str()))?;
         self.dataset
             .attributes_mut()
             .insert(name.to_string(), value.clone());
@@ -470,6 +477,8 @@ impl DatasetOp<Zarr> for ZarrDataset {
     }
 
     fn reshape(&mut self, shape: &Shape) -> Result<()> {
+        self.store
+            .prepare_change(edit::parent(self.dataset.path().as_str()))?;
         self.dataset
             .set_shape(shape.as_ref().iter().map(|x| *x as u64).collect())?;
         self.dataset.store_metadata()?;
@@ -728,8 +737,12 @@ fn create_dataset<T: BackendData>(
     config: WriteConfig,
     is_growing: bool,
 ) -> Result<ZarrDataset> {
-    let dataset =
-        new_empty_dataset_helper::<T, _>(store.inner.clone(), path, shape, config, is_growing)?;
+    let dataset = match store.prepare_change(edit::parent(path))? {
+        edit::Version::V2 => edit::new_array::<T>(store, path, shape, &config, is_growing)?,
+        edit::Version::V3 => {
+            new_empty_dataset_helper::<T, _>(store.inner.clone(), path, shape, config, is_growing)?
+        }
+    };
     dataset.store_metadata()?;
     let cache = zarrs::array::ArrayShardedReadableExtCache::new(&dataset);
     Ok(ZarrDataset {
@@ -839,6 +852,8 @@ fn new_empty_dataset_helper<T: BackendData, S: ?Sized>(
 
     Ok(array)
 }
+
+mod edit;
 
 /// test module
 #[cfg(test)]

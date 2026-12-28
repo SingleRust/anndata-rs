@@ -1,3 +1,20 @@
+/// Evaluate `$body` with `$B` as the backend called `$name`.
+macro_rules! with_backend {
+    ($name:expr, $B:ident => $body:expr) => {
+        match $name {
+            <anndata_hdf5::H5 as anndata::Backend>::NAME => {
+                type $B = anndata_hdf5::H5;
+                $body
+            }
+            <anndata_zarr::Zarr as anndata::Backend>::NAME => {
+                type $B = anndata_zarr::Zarr;
+                $body
+            }
+            x => anyhow::bail!("Unknown backend: {x}"),
+        }
+    };
+}
+
 mod backed;
 mod dataset;
 pub mod memory;
@@ -9,9 +26,10 @@ pub use memory::PyAnnData;
 use crate::data::to_select_elem;
 use anndata;
 use anndata::concat::JoinType;
-use anndata::data::{DataFrameIndex, SelectInfoElem};
-use anndata::{ArrayData, ArrayElemOp, AxisArraysOp, Backend, Data, ElemCollectionOp};
+use anndata::data::{DataFrameIndex, SelectInfoElem, utils::check_output};
+use anndata::{AnnDataOp, ArrayData, ArrayElemOp, AxisArraysOp, Backend, Data, ElemCollectionOp};
 use anndata_hdf5::H5;
+use anndata_zarr::{Zarr, is_remote};
 use anyhow::{Result, bail};
 use pyo3::exceptions::PyKeyError;
 use pyo3::prelude::*;
@@ -20,9 +38,27 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(crate) fn get_backend<P: AsRef<Path>>(_filename: P, backend: Option<&str>) -> &str {
-    // HDF5 is the only supported backend for now, whatever the file extension.
-    backend.unwrap_or(H5::NAME)
+/// The backend for a file, by its name if not given.
+pub(crate) fn get_backend<'a>(filename: &Path, backend: Option<&'a str>) -> &'a str {
+    backend.unwrap_or_else(|| {
+        let is_zarr = filename
+            .extension()
+            .is_some_and(|x| x == "zarr" || x == "zarrs");
+        if is_zarr || is_remote(filename) || filename.is_dir() {
+            Zarr::NAME
+        } else {
+            H5::NAME
+        }
+    })
+}
+
+/// Open a file in the given mode.
+pub(crate) fn open_store<B: Backend>(filename: &Path, mode: &str) -> Result<B::Store> {
+    match mode {
+        "r" => B::open(filename),
+        "r+" => B::open_rw(filename),
+        _ => bail!("Unknown mode: {mode}"),
+    }
 }
 
 /// Extract an iterable of strings.
@@ -108,19 +144,32 @@ pub(crate) fn copy_axis_arrays(
     Ok(())
 }
 
-/// Read `.h5ad`-formatted hdf5 file.
+/// Python's reader is for local stores, and needs `zarr` 3 for format 3.
+fn python_can_read_zarr(py: Python<'_>, path: &Path) -> PyResult<bool> {
+    if !path.join("zarr.json").exists() {
+        return Ok(path.exists());
+    }
+    let version: String = PyModule::import(py, "zarr")?
+        .getattr("__version__")?
+        .extract()?;
+    Ok(!version.starts_with("2."))
+}
+
+/// Read a `.h5ad` file or a zarr store.
 ///
 /// Parameters
 /// ----------
 ///
 /// filename: Path
-///     File name of data file.
+///     File name of data file. Zarr stores can also be `s3://` or `https://` URLs.
+///     For these, credentials, region and endpoint are read from the `AWS_*` environment variables.
 /// backed: Literal['r', 'r+'] | None
 ///     Default is `r+`.
 ///     If `'r'`, the file is opened in read-only mode.
 ///     If `'r+'`, the file is opened in read/write mode.
 ///     If `None`, the `AnnData` object is read into memory.
-/// backend: Literal['hdf5']
+/// backend: Literal['hdf5', 'zarr'] | None
+///     If `None`, zarr for `.zarr` names, folders and URLs, else HDF5.
 #[pyfunction]
 #[pyo3(
     signature = (filename, backed="r+", backend=None),
@@ -132,20 +181,22 @@ pub fn read<'py>(
     backed: Option<&str>,
     backend: Option<&str>,
 ) -> Result<Bound<'py, PyAny>> {
-    let adata = match backed {
-        Some(m) => {
-            let backend = get_backend(&filename, backend);
-            AnnData::new_from(filename, m, backend)?
-                .into_pyobject(py)?
-                .into_any()
+    let backend = get_backend(&filename, backend);
+    if let Some(mode) = backed {
+        let adata = AnnData::new_from(&filename, mode, backend)?;
+        return Ok(adata.into_pyobject(py)?.into_any());
+    }
+    let read = match backend {
+        H5::NAME => "read_h5ad",
+        Zarr::NAME if python_can_read_zarr(py, &filename)? => "read_zarr",
+        Zarr::NAME => {
+            let adata = AnnData::new_from(&filename, "r", backend)?;
+            return Ok(adata.to_memory(py, None)?.into_pyobject(py)?);
         }
-        None => PyModule::import(py, "anndata")?
-            .getattr("read_h5ad")?
-            .call1((filename,))?
-            .into_pyobject(py)?
-            .into_any(),
+        x => bail!("Unknown backend: {x}"),
     };
-    Ok(adata)
+    let anndata = PyModule::import(py, "anndata")?;
+    Ok(anndata.getattr(read)?.call1((filename,))?)
 }
 
 /// Concatenates `AnnData` objects.
@@ -167,8 +218,8 @@ pub fn read<'py>(
 ///     Names for each object being added. These values are used for column values for label.
 /// file: Path | None
 ///     If provided, the concatenated `AnnData` will be saved to this file.
-/// backend: Literal['hdf5']
-///     Backend to use for writing the output file.
+/// backend: Literal['hdf5', 'zarr'] | None
+///     Backend to use for writing the output file. If `None`, chosen by the file name.
 ///
 /// Returns
 /// -------
@@ -193,67 +244,60 @@ pub fn concat<'py>(
     file: Option<PathBuf>,
     backend: Option<&str>,
 ) -> Result<Bound<'py, PyAny>> {
-    enum T<'a> {
-        H5(anndata::AnnData<H5>),
-        Py(PyAnnData<'a>),
-    }
-
     let join = match join {
         "inner" => JoinType::Inner,
         "outer" => JoinType::Outer,
         _ => bail!("Unknown join type: {join}"),
     };
-
     let keys = keys.as_deref();
-    let out = if let Some(file) = file {
-        let backend = get_backend(&file, backend);
-        match backend {
-            H5::NAME => {
-                let adata = anndata::AnnData::<H5>::new(file)?;
-                T::H5(adata)
-            }
-            backend => bail!("Backend {backend} is not supported yet"),
-        }
-    } else {
-        T::Py(PyAnnData::new(py)?)
+
+    let Some(file) = file else {
+        let out = PyAnnData::new(py)?;
+        concat_into(py, adatas, join, label, keys, &out)?;
+        return Ok(out.into_pyobject(py)?);
     };
-
-    if !adatas.is_empty() {
-        if let Ok(adata) = adatas[0].extract::<AnnData>(py) {
-            match adata.backend().as_str() {
-                H5::NAME => {
-                    let adatas = adatas
-                        .into_iter()
-                        .map(|x| x.extract::<AnnData>(py).map_err(PyErr::from))
-                        .collect::<PyResult<Vec<_>>>()?;
-                    let adatas = adatas
-                        .iter()
-                        .map(backed::AnnData::inner_ref::<H5>)
-                        .collect::<Result<Vec<_>>>()?;
-                    let adatas: Vec<_> = adatas.iter().map(|x| &**x).collect();
-                    match &out {
-                        T::H5(out) => anndata::concat::concat(&adatas, join, label, keys, out)?,
-                        T::Py(out) => anndata::concat::concat(&adatas, join, label, keys, out)?,
-                    }
-                }
-                backend => bail!("Backend {backend} is not supported yet"),
-            }
-        } else {
-            let adatas = adatas
-                .into_iter()
-                .map(|x| x.extract::<PyAnnData>(py))
-                .collect::<PyResult<Vec<_>>>()?;
-            match &out {
-                T::H5(out) => anndata::concat::concat(&adatas, join, label, keys, out)?,
-                T::Py(out) => anndata::concat::concat(&adatas, join, label, keys, out)?,
-            }
+    for adata in &adatas {
+        if let Ok(adata) = adata.extract::<AnnData>(py) {
+            check_output(&adata.filename(), &file)?;
         }
     }
+    with_backend!(get_backend(&file, backend), B => {
+        let out = anndata::AnnData::<B>::new(file)?;
+        concat_into(py, adatas, join, label, keys, &out)?;
+        Ok(AnnData::from(out).into_pyobject(py)?.into_any())
+    })
+}
 
-    match out {
-        T::H5(adata) => Ok(AnnData::from(adata).into_pyobject(py)?.into_any()),
-        T::Py(adata) => Ok(adata.into_pyobject(py)?.into_any()),
-    }
+fn concat_into(
+    py: Python<'_>,
+    adatas: Vec<Py<PyAny>>,
+    join: JoinType,
+    label: Option<&str>,
+    keys: Option<&[String]>,
+    out: &impl AnnDataOp,
+) -> Result<()> {
+    let Some(first) = adatas.first() else {
+        return Ok(());
+    };
+    let Ok(first) = first.extract::<AnnData>(py) else {
+        let adatas = adatas
+            .into_iter()
+            .map(|x| x.extract::<PyAnnData>(py))
+            .collect::<PyResult<Vec<_>>>()?;
+        return anndata::concat::concat(&adatas, join, label, keys, out);
+    };
+    let adatas = adatas
+        .into_iter()
+        .map(|x| x.extract::<AnnData>(py).map_err(PyErr::from))
+        .collect::<PyResult<Vec<_>>>()?;
+    with_backend!(first.backend().as_str(), B => {
+        let adatas = adatas
+            .iter()
+            .map(backed::AnnData::inner_ref::<B>)
+            .collect::<Result<Vec<_>>>()?;
+        let adatas: Vec<_> = adatas.iter().map(|x| &**x).collect();
+        anndata::concat::concat(&adatas, join, label, keys, out)
+    })
 }
 
 /// Read Matrix Market file.
@@ -268,9 +312,9 @@ pub fn concat<'py>(
 /// var_names
 ///     File that stores the variable names.
 /// file
-///     File name of the output ".h5ad" file.
-/// backend: Literal['hdf5']
-///     Backend to use for writing the output file.
+///     File name of the output ".h5ad" or ".zarr" file.
+/// backend: Literal['hdf5', 'zarr'] | None
+///     Backend to use for writing the output file. If `None`, chosen by the file name.
 /// sorted
 ///     If true, the input matrix is assumed to be sorted by rows.
 ///     With `file`, this needs less memory, as the output is written while reading.
@@ -299,15 +343,11 @@ pub fn read_mtx<'py>(
         reader = reader.is_sorted();
     }
     if let Some(file) = file {
-        let backend = get_backend(&file, backend);
-        match backend {
-            H5::NAME => {
-                let adata = anndata::AnnData::<H5>::new(file)?;
-                reader.finish(&adata)?;
-                Ok(AnnData::from(adata).into_pyobject(py)?.into_any())
-            }
-            backend => bail!("Backend {backend} is not supported yet"),
-        }
+        with_backend!(get_backend(&file, backend), B => {
+            let adata = anndata::AnnData::<B>::new(file)?;
+            reader.finish(&adata)?;
+            Ok(AnnData::from(adata).into_pyobject(py)?.into_any())
+        })
     } else {
         let adata = PyAnnData::new(py)?;
         reader.finish(&adata)?;
@@ -317,8 +357,8 @@ pub fn read_mtx<'py>(
 
 /// Read `AnnDataSet` object.
 ///
-/// Read `AnnDataSet` from .h5ads file. If the file paths stored in `AnnDataSet`
-/// object are relative paths, it will look for component .h5ad files in .h5ads file's parent directory.
+/// Read `AnnDataSet` from .h5ads file or zarr store. If the file paths stored in `AnnDataSet`
+/// object are relative paths, it will look for component files in the parent directory of `filename`.
 ///
 /// Parameters
 /// ----------
@@ -333,8 +373,8 @@ pub fn read_mtx<'py>(
 ///     or a directory containing component anndata files.
 /// mode: str
 ///     "r": Read-only mode; "r+": can modify annotation file but not component anndata files.
-/// backend: Literal['hdf5']
-///     Backend to use for reading the annotation file.
+/// backend: Literal['hdf5', 'zarr'] | None
+///     Backend to use for reading the annotation and component files. If `None`, chosen by the file name.
 ///
 /// Returns
 /// -------
@@ -345,7 +385,7 @@ pub fn read_mtx<'py>(
     text_signature = "(filename, *, adata_files_update=None, mode='r+', backend=None)",
 )]
 pub fn read_dataset(
-    filename: PathBuf,
+    #[allow(clippy::needless_pass_by_value)] filename: PathBuf,
     adata_files_update: Option<LocationUpdate>,
     mode: &str,
     backend: Option<&str>,
@@ -355,18 +395,10 @@ pub fn read_dataset(
         Some(LocationUpdate::Dir(dir)) => Some(Err(dir)),
         None => None,
     };
-    let backend = get_backend(&filename, backend);
-    match backend {
-        H5::NAME => {
-            let file = match mode {
-                "r" => H5::open(filename)?,
-                "r+" => H5::open_rw(filename)?,
-                _ => bail!("Unknown mode: {mode}"),
-            };
-            Ok(anndata::AnnDataSet::<H5>::open(file, adata_files_update)?.into())
-        }
-        backend => bail!("Backend {backend} is not supported yet"),
-    }
+    with_backend!(get_backend(&filename, backend), B => {
+        let file = open_store::<B>(&filename, mode)?;
+        Ok(anndata::AnnDataSet::<B>::open(file, adata_files_update)?.into())
+    })
 }
 
 #[derive(FromPyObject)]

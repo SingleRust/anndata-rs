@@ -168,6 +168,10 @@ impl<B: Backend> AnnData<B> {
             n_vars.try_set(var.height())?;
         }
 
+        if x.is_none() && obs.is_none() && var.is_none() {
+            file.check_exists()?;
+        }
+
         let (obsm, obsp, varm, varp, uns, layers) = open_mappings(&file, &n_obs, &n_vars)?;
 
         Ok(Self {
@@ -268,6 +272,7 @@ impl<B: Backend> AnnData<B> {
             .collect(),
         };
 
+        utils::check_output(&self.filename(), filename.as_ref())?;
         let adata = AnnData::<O>::new(filename)?;
 
         adata.set_n_obs(self.n_obs()?)?;
@@ -347,6 +352,7 @@ impl<B: Backend> AnnData<B> {
         let full = SelectInfoElem::full();
         let n_obs = SelectInfoElemBounds::new(&obs_idx, self.n_obs()?)?.len();
         let n_vars = SelectInfoElemBounds::new(&var_idx, self.n_vars()?)?.len();
+        utils::check_output(&self.filename(), filename.as_ref())?;
         let adata = AnnData::<O>::new(filename)?;
         adata.set_n_obs(n_obs)?;
         adata.set_n_vars(n_vars)?;

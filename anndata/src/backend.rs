@@ -177,6 +177,15 @@ pub trait StoreOp<B: Backend + ?Sized> {
     ///
     /// Returns an error if the backend fails to close the file.
     fn close(self) -> Result<()>;
+
+    /// Called if nothing was found in the store.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no store. The default is for backends that notice it on opening.
+    fn check_exists(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub trait GroupOp<B: Backend + ?Sized> {

@@ -191,7 +191,11 @@ impl Folder {
         let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let url = format!("{}/anndata-rs-test-{time}", bucket.trim_end_matches('/'));
         println!("testing in {url}");
-        let files = Zarr::open(&url)?;
+        let files = Zarr::open_rw(&url)?;
+        for store in [Zarr::open(&url)?, Zarr::open_rw(&url)?] {
+            let error = AnnData::<Zarr>::open(store).unwrap_err();
+            assert!(error.to_string().contains("no zarr store"), "{error}");
+        }
         Ok(Self { url, files })
     }
 

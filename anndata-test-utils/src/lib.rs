@@ -47,17 +47,15 @@ pub fn test_basic<B: Backend>() {
         let ann2 = AnnData::<B>::new(dir.join("test2")).unwrap();
         ann2.close().unwrap();
         // A file without `uns` reads it as empty. Adding creates it, or reports the write error
-        // in a read-only file (Zarr has no read-only mode).
+        // in a read-only file.
         let ann2 = AnnData::<B>::open(B::open(dir.join("test2")).unwrap()).unwrap();
         assert_eq!(ann2.uns().unwrap().keys().unwrap(), [] as [String; 0]);
-        let added = ann2.uns().unwrap().add("a", 1);
-        if B::NAME == "hdf5" {
-            let err = added.unwrap_err();
-            assert!(!err.to_string().contains("empty slot"), "{err:?}");
-        } else {
-            added.unwrap();
-            assert_eq!(ann2.uns().unwrap().keys().unwrap(), ["a"]);
-        }
+        let err = ann2.uns().unwrap().add("a", 1).unwrap_err();
+        assert!(!err.to_string().contains("empty slot"), "{err:?}");
+        ann2.close().unwrap();
+        let ann2 = AnnData::<B>::open(B::open_rw(dir.join("test2")).unwrap()).unwrap();
+        ann2.uns().unwrap().add("a", 1).unwrap();
+        assert_eq!(ann2.uns().unwrap().keys().unwrap(), ["a"]);
 
         // A collection held past `close` does not write to the file
         let ann3 = AnnData::<B>::new(dir.join("test3")).unwrap();

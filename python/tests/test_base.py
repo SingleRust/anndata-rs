@@ -3,6 +3,7 @@ import uuid
 from pathlib import Path
 
 import anndata as ad
+import hdf5plugin
 import numpy as np
 import pandas as pd
 import polars as pl
@@ -14,7 +15,10 @@ from scipy.sparse import csc_matrix, csr_matrix
 
 from anndata_rs import AnnData, AnnDataSet, read
 
-BACKENDS = ["hdf5"]
+# h5py needs the Blosc filter to read what the HDF5 backend writes (importing already does this)
+hdf5plugin.register()
+
+BACKENDS = ["hdf5", "zarr"]
 
 
 def h5ad(dir=Path("./")):

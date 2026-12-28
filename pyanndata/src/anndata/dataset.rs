@@ -5,11 +5,12 @@ use crate::data::{PyArrayData, PyData, isinstance_of_pandas};
 use crate::{AnnData, PyAnnData};
 
 use anndata::container::Slot;
-use anndata::data::{ArrayData, DataFrameIndex, SelectInfoElem, SelectInfoElemBounds};
+use anndata::data::{
+    ArrayData, DataFrameIndex, SelectInfoElem, SelectInfoElemBounds, utils::check_output,
+};
 use anndata::{self, ArrayElemOp, Selectable};
 use anndata::{AnnDataOp, Backend};
-use anndata_hdf5::H5;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use downcast_rs::{Downcast, impl_downcast};
 use pyo3::prelude::*;
 use pyo3_polars::PyDataFrame;
@@ -34,8 +35,9 @@ use super::{copy_axis_arrays, copy_uns, extract_strings, get_backend, select_by_
         The column name in obs to store the keys
     use_abolute_path: bool
         Whether to store absolute paths of the component anndata files.
-    backend: Literal['hdf5']
-        The backend to use for the `AnnDataSet` object.
+    backend: Literal['hdf5', 'zarr'] | None
+        The backend of the `AnnDataSet` object and all `AnnData` objects in it.
+        If None, zarr for `.zarr` and `.zarrs` names, folders and URLs, else HDF5.
 
     Note
     ----
@@ -115,29 +117,32 @@ impl AnnDataSet {
         use_absolute_path: bool,
         backend: Option<&str>,
     ) -> Result<Self> {
-        let backend = get_backend(&filename, backend);
-        match backend {
-            H5::NAME => {
-                let anndatas = adatas
-                    .into_iter()
-                    .map(|(key, data_file)| {
-                        let adata = match data_file {
-                            AnnDataFile::Data(data) => data
-                                .borrow()
-                                .take_inner::<H5>()
-                                .context("AnnData object is closed")?,
-                            AnnDataFile::Path(path) => anndata::AnnData::open(H5::open(path)?)?,
-                        };
-                        Ok((key, adata))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(
-                    anndata::AnnDataSet::new(anndatas, filename, add_key, use_absolute_path)?
-                        .into(),
-                )
+        with_backend!(get_backend(&filename, backend), B => {
+            // Errors must not close the objects, so check them all before taking the first
+            for (_, data_file) in &adatas {
+                match data_file {
+                    AnnDataFile::Data(data) => {
+                        let data = data.borrow();
+                        check_output(&data.inner_ref::<B>()?.filename(), &filename)?;
+                    }
+                    AnnDataFile::Path(path) => check_output(path, &filename)?,
+                }
             }
-            backend => bail!("Backend {backend} is not supported yet"),
-        }
+            let anndatas = adatas
+                .into_iter()
+                .map(|(key, data_file)| {
+                    let adata = match data_file {
+                        AnnDataFile::Data(data) => {
+                            let data = data.borrow();
+                            data.take_inner::<B>().context("AnnData object is closed")?
+                        }
+                        AnnDataFile::Path(path) => anndata::AnnData::open(B::open(path)?)?,
+                    };
+                    Ok((key, adata))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(anndata::AnnDataSet::new(anndatas, filename, add_key, use_absolute_path)?.into())
+        })
     }
 
     /// Shape of data matrix (`n_obs`, `n_vars`).
@@ -309,7 +314,7 @@ impl AnnDataSet {
     /// Convert `AnnDataSet` to `AnnData` object.
     #[pyo3(
         signature = (obs_indices=None, var_indices=None, copy_x=true, file=None, backend=None),
-        text_signature = "($self, obs_indices=None, var_indices=None, copy_x=True, file=None, backed=None)",
+        text_signature = "($self, obs_indices=None, var_indices=None, copy_x=True, file=None, backend=None)",
     )]
     pub fn to_adata<'py>(
         &self,
@@ -643,14 +648,10 @@ impl<B: Backend> AnnDataSetTrait for Slot<anndata::AnnDataSet<B>> {
     ) -> Result<Bound<'py, PyAny>> {
         let inner = self.inner()?;
         if let Some(file) = file {
-            let backend = get_backend(&file, backend);
-            match backend {
-                H5::NAME => {
-                    let adata = inner.to_adata_select::<H5, _, _>(slice, file, copy_x)?;
-                    Ok(AnnData::from(adata).into_pyobject(py)?.into_any())
-                }
-                x => bail!("Unsupported backend: {x}"),
-            }
+            with_backend!(get_backend(&file, backend), O => {
+                let adata = inner.to_adata_select::<O, _, _>(slice, file, copy_x)?;
+                Ok(AnnData::from(adata).into_pyobject(py)?.into_any())
+            })
         } else {
             let adata = PyAnnData::new(py)?;
             let obs_slice = SelectInfoElemBounds::new(&slice[0], inner.n_obs()?)?;
@@ -708,7 +709,7 @@ impl<B: Backend> AnnDataSetTrait for Slot<anndata::AnnDataSet<B>> {
             key.extract::<Vec<Option<String>>>()?
         };
 
-        let split_data = inner.split_obs_by::<H5, _>(&keys, &out_dir)?;
+        let split_data = inner.split_obs_by::<B, _>(&keys, &out_dir)?;
         split_data
             .into_iter()
             .map(|(k, v)| Ok((k, AnnData::from(v))))

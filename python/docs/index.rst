@@ -20,9 +20,9 @@ Key differences from Python ``anndata``
 1. ``AnnData`` is opened in backed mode by default.
 2. Elements are lazily loaded; arrays are read when requested.
 3. Subsetting writes/copies data instead of creating AnnData views.
-4. The current Python package is centered on HDF5/``.h5ad`` workflows. Use
-   the Rust API directly for the full set of Rust backend features, including
-   object-store Zarr workflows.
+4. Zarr stores can also be opened from object stores, such as
+   ``read("s3://bucket/data.zarr", backed="r")``. Credentials, region and
+   endpoint are read from the ``AWS_*`` environment variables.
 
 Package layout note
 -------------------

@@ -369,10 +369,11 @@ pub trait AnnDataOp {
 
         // Create anndata files
         std::fs::create_dir_all(&out_dir)?;
+        let suffix = if B::NAME == "zarr" { "zarr" } else { "h5ad" };
         let adatas: Vec<_> = indices
             .into_iter()
             .map(|(key, idx)| {
-                let path = out_dir.as_ref().join(format!("{key}.h5ad"));
+                let path = out_dir.as_ref().join(format!("{key}.{suffix}"));
                 let adata = AnnData::<B>::new(&path)?;
                 adata.set_n_obs(idx.len())?;
                 adata.set_n_vars(n_vars)?;

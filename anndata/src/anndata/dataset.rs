@@ -144,11 +144,14 @@ impl<B: Backend> AnnDataSet<B> {
         S: ToString,
         P: AsRef<Path>,
     {
-        let mut adatas = data.into_iter().peekable();
+        let adatas: Vec<_> = data.into_iter().collect();
+        for (_, adata) in &adatas {
+            utils::check_output(&adata.filename(), filename.as_ref())?;
+        }
         let mut annotation = AnnData::new(filename)?;
 
         // Set VAR.
-        let first = &adatas.peek().context("no AnnData objects")?.1;
+        let first = &adatas.first().context("no AnnData objects")?.1;
         let var_names = first.var_names()?;
         let n_vars = first.n_vars()?;
         annotation.n_vars = Dim::new(n_vars);
@@ -292,12 +295,21 @@ impl<B: Backend> AnnDataSet<B> {
         })
     }
 
+    fn check_output(&self, out: &Path) -> Result<()> {
+        let anndatas = self.anndatas.inner()?;
+        anndatas
+            .files
+            .iter()
+            .try_for_each(|x| utils::check_output(&x.filename(), out))
+    }
+
     /// Convert `AnnDataSet` to `AnnData` object
     ///
     /// # Errors
     ///
     /// Returns an error if the output file cannot be written or `X` cannot be copied.
     pub fn to_adata<O: Backend, P: AsRef<Path>>(&self, out: P, copy_x: bool) -> Result<AnnData<O>> {
+        self.check_output(out.as_ref())?;
         self.annotation.write::<O, _>(&out, None, None)?;
         let adata = AnnData::open(O::open_rw(&out)?)?;
         if copy_x && let Some(x) = &self.anndatas.inner()?.x {
@@ -319,6 +331,7 @@ impl<B: Backend> AnnDataSet<B> {
         P: AsRef<Path>,
         S: AsRef<[SelectInfoElem]>,
     {
+        self.check_output(out.as_ref())?;
         self.annotation.write_select::<O, _, _>(&select, &out)?;
         let adata = AnnData::open(O::open_rw(&out)?)?;
         if copy_x && let Some(x) = &self.anndatas.inner()?.x {

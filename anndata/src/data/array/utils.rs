@@ -4,11 +4,12 @@ use crate::backend::{
 };
 use crate::data::{SelectInfoElem, Shape};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use itertools::Itertools;
 use num::Integer;
 use num::traits::{FromPrimitive, ToPrimitive};
 use sprs::{CsMatI, SpIndex};
+use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FormatError {
@@ -446,6 +447,23 @@ pub(crate) fn alloc_block_size_with_shape(shape: &Shape, total: usize) -> Shape 
 )]
 fn get_block_size(n: usize, total: usize) -> usize {
     (total as f64).powf(1.0 / n as f64).ceil() as usize
+}
+
+/// Backends replace existing files, so an output must not be read from.
+///
+/// # Errors
+///
+/// Returns an error if both are the same file.
+pub fn check_output(input: &Path, output: &Path) -> Result<()> {
+    let is_same = input == output
+        || std::fs::canonicalize(input)
+            .is_ok_and(|x| std::fs::canonicalize(output).is_ok_and(|y| x == y));
+    ensure!(
+        !is_same,
+        "cannot overwrite {} while reading from it",
+        input.display()
+    );
+    Ok(())
 }
 
 const _: () = assert!(usize::BITS >= 64, "anndata-rs needs a 64-bit target");

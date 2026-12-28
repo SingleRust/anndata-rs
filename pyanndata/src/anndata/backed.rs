@@ -8,16 +8,16 @@ use anndata::container::Slot;
 use anndata::data::{DataFrameIndex, SelectInfoElem, SelectInfoElemBounds};
 use anndata::{self, ArrayElemOp, Selectable};
 use anndata::{AnnDataOp, ArrayData, Backend};
-use anndata_hdf5::H5;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result};
 use downcast_rs::{Downcast, impl_downcast};
 use pyo3::prelude::*;
 use pyo3_polars::PyDataFrame;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::{
-    copy_axis_arrays, copy_uns, extract_strings, get_backend, parse_partial, select_by_names,
+    copy_axis_arrays, copy_uns, extract_strings, get_backend, open_store, parse_partial,
+    select_by_names,
 };
 
 /** An annotated data matrix.
@@ -25,8 +25,8 @@ use super::{
     `AnnData` stores a data matrix `X` together with annotations of
     observations `obs` (`obsm`, `obsp`), variables `var` (`varm`, `varp`),
     and unstructured annotations `uns`.
-    `AnnData` is stored as a HDF5 file. Opening/creating an `AnnData` object
-    does not read data from the HDF5 file. Data is copied to memory only when
+    `AnnData` is stored as a HDF5 file or a zarr store. Opening/creating an `AnnData`
+    object does not read data from the file. Data is copied to memory only when
     individual element is requested (or when cache is turned on).
 
     Parameters
@@ -49,7 +49,7 @@ use super::{
     filename
         Name of backing file.
     backend
-        The backend to use. The Python bindings currently support "hdf5".
+        "hdf5" or "zarr". If None, zarr for `.zarr` names, folders and URLs, else HDF5.
 
     Note
     ----
@@ -87,13 +87,20 @@ impl AnnData {
     ///
     /// # Errors
     ///
-    /// Returns an error if the `AnnData` object has been closed.
+    /// Returns an error if the `AnnData` object has been closed or has another backend.
     pub fn inner_ref<B: Backend>(
         &self,
     ) -> Result<anndata::container::Inner<'_, anndata::AnnData<B>>> {
         self.0
             .downcast_ref::<InnerAnnData<B>>()
-            .expect("downcast to anndata failed")
+            .with_context(|| {
+                let (found, name) = (self.0.backend(), self.0.filename());
+                format!(
+                    "expected {} files, but {} is {found}",
+                    B::NAME,
+                    name.display()
+                )
+            })?
             .adata
             .inner()
     }
@@ -103,18 +110,10 @@ impl AnnData {
     /// # Errors
     ///
     /// Returns an error if the mode or backend is unknown, or the file cannot be opened.
-    pub fn new_from(filename: PathBuf, mode: &str, backend: &str) -> Result<Self> {
-        match backend {
-            H5::NAME => {
-                let file = match mode {
-                    "r" => H5::open(filename)?,
-                    "r+" => H5::open_rw(filename)?,
-                    _ => bail!("Unknown mode: {mode}"),
-                };
-                anndata::AnnData::<H5>::open(file).map(Into::into)
-            }
-            x => bail!("Unknown backend: {x}"),
-        }
+    pub fn new_from(filename: &Path, mode: &str, backend: &str) -> Result<Self> {
+        with_backend!(backend, B => {
+            anndata::AnnData::<B>::open(open_store::<B>(filename, mode)?).map(Into::into)
+        })
     }
 
     fn select_obs(&self, ix: &Bound<'_, PyAny>) -> PyResult<SelectInfoElem> {
@@ -159,10 +158,8 @@ impl AnnData {
         backend: Option<&str>,
     ) -> Result<Self> {
         let backend = get_backend(&filename, backend);
-        let adata: AnnData = match backend {
-            H5::NAME => anndata::AnnData::<H5>::new(filename)?.into(),
-            backend => bail!("Unknown backend: {backend}"),
-        };
+        let adata: AnnData =
+            with_backend!(backend, B => anndata::AnnData::<B>::new(filename)?.into());
 
         if X.is_some() {
             adata.set_x(X)?;
@@ -369,13 +366,13 @@ impl AnnData {
     /// var_indices
     ///     var indices
     /// out: Path | None
-    ///     File name of the output `.h5ad` file. When `inplace=False`,
+    ///     File name of the output `.h5ad` or `.zarr` file. When `inplace=False`,
     ///     the result is written to this file. If `None`, an in-memory `AnnData`
     ///     is returned. This parameter is ignored when `inplace=True`.
     /// inplace: bool
     ///     Whether to modify the `AnnData` object in place or return a new `AnnData` object.
-    /// backend: str | None
-    ///     The backend to use. The Python bindings currently support "hdf5".
+    /// backend: Literal['hdf5', 'zarr'] | None
+    ///     The backend to use. If None, zarr for `.zarr` names, folders and URLs, else HDF5.
     ///
     /// Returns
     /// -------
@@ -451,7 +448,7 @@ impl AnnData {
         self.0.chunked_x(chunk_size)
     }
 
-    /// Filename of the backing .h5ad file.
+    /// Filename of the backing file.
     ///
     /// Returns
     /// -------
@@ -505,14 +502,14 @@ impl AnnData {
         self.0.open(mode)
     }
 
-    /// Write .h5ad-formatted hdf5 file.
+    /// Write a `.h5ad` file or a zarr store.
     ///
     /// Parameters
     /// ----------
     /// filename: Path
-    ///     File name of the output `.h5ad` file.
-    /// backend: Literal['hdf5']
-    ///     The backend to use. The Python bindings currently support "hdf5".
+    ///     File name of the output `.h5ad` or `.zarr` file.
+    /// backend: Literal['hdf5', 'zarr'] | None
+    ///     The backend to use. If None, zarr for `.zarr` names, folders and URLs, else HDF5.
     /// partial : list[str] | None
     ///     A list of fields to copy. If None, copies all fields. Possible fields are:
     ///     "X", "obs", "var", "obsm", "obsp", "varm", "varp", "uns", "layers".
@@ -521,16 +518,17 @@ impl AnnData {
     ///     rites the data matrix in chunks of the specified size.
     ///     This can be useful for saving large datasets that do not fit into memory.
     #[pyo3(
-        signature = (filename, backend=H5::NAME, partial=None, chunk_size=None),
-        text_signature = "($self, filename, backend='hdf5', partial=None, chunk_size=None)",
+        signature = (filename, backend=None, partial=None, chunk_size=None),
+        text_signature = "($self, filename, backend=None, partial=None, chunk_size=None)",
     )]
     pub fn write(
         &self,
         filename: PathBuf,
-        backend: &str,
+        backend: Option<&str>,
         partial: Option<Bound<PyAny>>,
         chunk_size: Option<usize>,
     ) -> Result<()> {
+        let backend = get_backend(&filename, backend);
         let partial = parse_partial(partial)?;
         self.0.write(filename, backend, partial, chunk_size)
     }
@@ -540,9 +538,9 @@ impl AnnData {
     /// Parameters
     /// ----------
     /// filename
-    ///     File name of the output `.h5ad` file.
-    /// backend: Literal['hdf5']
-    ///     The backend to use. The Python bindings currently support "hdf5".
+    ///     File name of the output `.h5ad` or `.zarr` file.
+    /// backend: Literal['hdf5', 'zarr'] | None
+    ///     The backend to use. If None, zarr for `.zarr` names, folders and URLs, else HDF5.
     /// partial : list[str] | None
     ///     A list of fields to copy. If None, copies all fields. Possible fields are:
     ///     "X", "obs", "var", "obsm", "obsp", "varm", "varp", "uns", "layers".
@@ -555,16 +553,17 @@ impl AnnData {
     /// -------
     /// AnnData
     #[pyo3(
-        signature = (filename, backend=H5::NAME, partial=None, chunk_size=None),
-        text_signature = "($self, filename, backend='hdf5', partial=None, chunk_size=None)",
+        signature = (filename, backend=None, partial=None, chunk_size=None),
+        text_signature = "($self, filename, backend=None, partial=None, chunk_size=None)",
     )]
     fn copy(
         &self,
         filename: PathBuf,
-        backend: &str,
+        backend: Option<&str>,
         partial: Option<Bound<PyAny>>,
         chunk_size: Option<usize>,
     ) -> Result<Self> {
+        let backend = get_backend(&filename, backend);
         let partial = parse_partial(partial)?;
         self.0.copy(filename, backend, partial, chunk_size)
     }
@@ -884,17 +883,9 @@ impl<B: Backend> AnnDataTrait for InnerAnnData<B> {
             Ok(None)
         } else if let Some(file) = file {
             let backend = get_backend(&file, backend);
-            match backend {
-                H5::NAME => {
-                    inner.write_select::<H5, _, _>(slice, &file)?;
-                    Ok(Some(
-                        AnnData::new_from(file, "r+", backend)?
-                            .into_pyobject(py)?
-                            .into_any(),
-                    ))
-                }
-                x => bail!("Unsupported backend: {x}"),
-            }
+            with_backend!(backend, O => inner.write_select::<O, _, _>(slice, &file)?);
+            let adata = AnnData::new_from(&file, "r+", backend)?;
+            Ok(Some(adata.into_pyobject(py)?.into_any()))
         } else {
             let adata = PyAnnData::new(py)?;
             let obs_slice = SelectInfoElemBounds::new(&slice[0], inner.n_obs()?)?;
@@ -962,7 +953,7 @@ impl<B: Backend> AnnDataTrait for InnerAnnData<B> {
             key.extract::<Vec<Option<String>>>()?
         };
 
-        let split_data = inner.split_obs_by::<H5, _>(&keys, &out_dir)?;
+        let split_data = inner.split_obs_by::<B, _>(&keys, &out_dir)?;
         split_data
             .into_iter()
             .map(|(k, v)| Ok((k, AnnData::from(v))))
@@ -980,13 +971,8 @@ impl<B: Backend> AnnDataTrait for InnerAnnData<B> {
         partial: Option<HashSet<String>>,
         chunk_size: Option<usize>,
     ) -> Result<()> {
-        match backend {
-            H5::NAME => self
-                .adata
-                .inner()?
-                .write::<H5, _>(filename, partial, chunk_size),
-            x => bail!("Unsupported backend: {x}"),
-        }
+        let inner = self.adata.inner()?;
+        with_backend!(backend, O => inner.write::<O, _>(filename, partial, chunk_size))
     }
 
     fn copy(
@@ -997,7 +983,7 @@ impl<B: Backend> AnnDataTrait for InnerAnnData<B> {
         chunk_size: Option<usize>,
     ) -> Result<AnnData> {
         AnnDataTrait::write(self, filename.clone(), backend, partial, chunk_size)?;
-        AnnData::new_from(filename, "r+", backend)
+        AnnData::new_from(&filename, "r+", backend)
     }
 
     fn to_memory<'py>(
@@ -1029,11 +1015,7 @@ impl<B: Backend> AnnDataTrait for InnerAnnData<B> {
 
     fn open(&self, mode: &str) -> Result<()> {
         if self.is_closed() {
-            let file = match mode {
-                "r" => B::open(self.filename())?,
-                "r+" => B::open_rw(self.filename())?,
-                _ => bail!("Unknown mode: {mode}"),
-            };
+            let file = open_store::<B>(&self.filename(), mode)?;
             self.adata.insert(anndata::AnnData::<B>::open(file)?);
         }
         Ok(())

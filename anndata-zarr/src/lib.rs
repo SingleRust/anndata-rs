@@ -1,5 +1,6 @@
 mod local;
 mod pick;
+mod read_only;
 mod remote;
 
 use anndata::{
@@ -7,9 +8,9 @@ use anndata::{
     data::{DynArray, DynCowArray, SelectInfoBounds, SelectInfoElem, SelectInfoElemBounds, Shape},
 };
 
-use crate::{local::LocalStore, remote::RemoteStore};
+use crate::{local::LocalStore, read_only::ReadOnly, remote::RemoteStore};
 use anndata::data::utils::to_usize;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use ndarray::{Array, ArrayView, Axis, CowArray, Dimension, IxDyn};
 use object_store::ObjectStore;
 use std::{
@@ -88,6 +89,7 @@ impl Backend for Zarr {
     /// datasets contain arrays.
     type Dataset = ZarrDataset;
 
+    /// Replaces an existing store or file, but no other folders.
     fn new<P: AsRef<Path>>(path: P) -> Result<Self::Store> {
         let remote = is_remote(path.as_ref());
         if !remote && path.as_ref().try_exists()? {
@@ -95,6 +97,11 @@ impl Backend for Zarr {
             if metadata.is_file() {
                 std::fs::remove_file(&path)?;
             } else {
+                ensure!(
+                    is_store(path.as_ref()) || std::fs::read_dir(&path)?.next().is_none(),
+                    "{} is a folder with other files, not a zarr store",
+                    path.as_ref().display()
+                );
                 std::fs::remove_dir_all(&path)?;
             }
         }
@@ -110,15 +117,23 @@ impl Backend for Zarr {
         Ok(store)
     }
 
-    /// Opens a file as read-only, file must exist.
+    /// Opens a store as read-only, it must exist.
     fn open<P: AsRef<Path>>(path: P) -> Result<Self::Store> {
-        ZarrStore::open(path)
+        let mut store = ZarrStore::open_existing(path)?;
+        store.inner = Arc::new(ReadOnly(store.inner));
+        Ok(store)
     }
 
-    /// Opens a file as read/write, file must exist.
+    /// Opens a store as read/write, it must exist.
     fn open_rw<P: AsRef<Path>>(path: P) -> Result<Self::Store> {
-        ZarrStore::open(path)
+        ZarrStore::open_existing(path)
     }
+}
+
+/// Whether a local folder is a zarr store.
+fn is_store(path: &Path) -> bool {
+    let names = ["zarr.json", ".zgroup", ".zarray", ".zattrs", ".zmetadata"];
+    names.iter().any(|x| path.join(x).is_file())
 }
 
 /// Forked processes have no threads, so they get a new one.
@@ -146,12 +161,20 @@ impl AsyncToSyncBlockOn for TokioBlockOn {
     }
 }
 
-fn is_remote(path: &Path) -> bool {
-    path.to_str().is_some_and(|p| {
-        ["s3://", "http://", "https://"]
-            .iter()
-            .any(|s| p.starts_with(s))
-    })
+/// Also as `s3:/...`, from `pathlib.Path("s3://...")`.
+const REMOTE: [&str; 3] = ["s3:/", "http:/", "https:/"];
+
+/// Whether `path` is a URL that [`Zarr`] can open.
+#[must_use]
+pub fn is_remote(path: &Path) -> bool {
+    path.to_str()
+        .is_some_and(|x| REMOTE.iter().any(|start| x.starts_with(start)))
+}
+
+fn to_url(path: &Path) -> Result<String> {
+    let path = path.to_str().context("Invalid path")?;
+    let (scheme, rest) = path.split_once(":/").context("not a URL")?;
+    Ok(format!("{scheme}://{}", rest.trim_start_matches('/')))
 }
 
 /// `AWS_*` and `AZURE_*` variables: credentials, region, endpoint.
@@ -177,9 +200,15 @@ fn clear_remote(store: &ZarrStore) -> Result<()> {
 impl ZarrStore {
     /// Open a local directory or a remote (`s3://`, `http(s)://`) store.
     fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let path = path.as_ref();
+        let mut path = path.as_ref().to_path_buf();
+        ensure!(
+            is_remote(&path) || !path.to_str().is_some_and(|x| x.contains("://")),
+            "unsupported URL: {}",
+            path.display()
+        );
         let mut remote = None;
-        let inner: Arc<dyn ReadableWritableListableStorageTraits> = if is_remote(path) {
+        let inner: Arc<dyn ReadableWritableListableStorageTraits> = if is_remote(&path) {
+            path = to_url(&path)?.into();
             let url = Url::parse(path.to_str().context("Invalid path")?)?;
             let (store, prefix) = object_store::parse_url_opts(&url, remote_options())?;
             let rooted_store: Arc<dyn ObjectStore> =
@@ -190,14 +219,28 @@ impl ZarrStore {
             remote = Some(store.clone());
             store
         } else {
-            Arc::new(LocalStore::new(path)?)
+            Arc::new(LocalStore::new(&path)?)
         };
         Ok(Self {
             changes: Arc::default(),
             inner,
-            path: path.to_path_buf(),
+            path,
             remote,
         })
+    }
+}
+
+impl ZarrStore {
+    fn open_existing<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let path = path.as_ref();
+        let store = Self::open(path)?;
+        // Remote: see `check_exists`
+        ensure!(
+            store.remote.is_some() || path.is_dir(),
+            "no zarr store at {}",
+            path.display()
+        );
+        Ok(store)
     }
 }
 
@@ -210,6 +253,13 @@ impl StoreOp<Zarr> for ZarrStore {
     /// Close the file.
     fn close(self) -> Result<()> {
         drop(self);
+        Ok(())
+    }
+
+    /// Not on opening: takes a request.
+    fn check_exists(&self) -> Result<()> {
+        let is_found = self.remote.is_none() || self.exists("")?;
+        ensure!(is_found, "no zarr store at {}", self.path.display());
         Ok(())
     }
 }
@@ -986,6 +1036,70 @@ mod tests {
                 anyhow::Ok(())
             })?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_only() -> Result<()> {
+        with_tmp_path(|path| {
+            assert!(Zarr::open(&path).is_err());
+            assert!(Zarr::open_rw(&path).is_err());
+            assert!(!path.exists());
+
+            let store = Zarr::new(&path)?;
+            let data = array![1, 2, 3].into_dyn();
+            store.new_array_dataset("x", data.view().into(), WriteConfig::default())?;
+            store.new_group("g")?.new_attr("a", 1)?;
+
+            let store = Zarr::open(&path)?;
+            let mut x = store.open_dataset("x")?;
+            assert_eq!(x.read_array::<i32, IxDyn>()?, data);
+            let all = [SelectInfoElem::full()];
+            assert!(x.write_array_slice(data.view().into(), &all).is_err());
+            assert!(x.reshape(&vec![5].into()).is_err());
+            assert!(x.new_attr("a", 2).is_err());
+            assert!(store.open_group("g")?.new_attr("a", 2).is_err());
+            assert!(store.new_group("h").is_err());
+            assert!(store.new_scalar_dataset("y", &1).is_err());
+            assert!(store.delete("x").is_err());
+
+            let store = Zarr::open_rw(&path)?;
+            let x = store.open_dataset("x")?;
+            assert_eq!(x.read_array::<i32, IxDyn>()?, data);
+            assert_eq!(store.open_group("g")?.get_attr::<i32>("a")?, 1);
+            x.write_array_slice((&data + 1).view().into(), &all)?;
+            assert_eq!(x.read_array::<i32, IxDyn>()?, &data + 1);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_new_keeps_other_folders() -> Result<()> {
+        with_tmp_path(|path| {
+            std::fs::create_dir_all(path.join("results"))?;
+            std::fs::write(path.join("results/notes.txt"), "text")?;
+            assert!(Zarr::new(&path).is_err());
+            assert!(Zarr::new(path.join("results")).is_err());
+            assert!(path.join("results/notes.txt").exists());
+
+            // Stores, files and empty folders are replaced
+            let store = path.join("store");
+            std::fs::create_dir_all(&store)?;
+            Zarr::new(&store)?.new_scalar_dataset("x", &1)?;
+            assert!(!Zarr::new(&store)?.exists("x")?);
+            std::fs::write(path.join("file"), "text")?;
+            Zarr::new(path.join("file"))?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_urls() -> Result<()> {
+        assert_eq!(to_url(Path::new("s3:/a/b"))?, "s3://a/b");
+        assert_eq!(to_url(Path::new("s3://a/b"))?, "s3://a/b");
+        assert_eq!(to_url(Path::new("http:/a:1/b"))?, "http://a:1/b");
+        assert!(Zarr::new("ftp://a/b").is_err());
+        assert!(!is_remote(Path::new("s3/a")));
         Ok(())
     }
 

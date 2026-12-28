@@ -243,12 +243,13 @@ fn test_written_files_without_obs_and_var() {
         assert_eq!(sizes::<O>(&other), [2, 3]);
 
         let keys = ["a", "b", "a", "a", "b"].map(|x| Some(x.to_owned()));
+        let suffix = if O::NAME == "zarr" { "zarr" } else { "h5ad" };
         let dir = path.with_extension("split");
         for (key, part) in adata.split_obs_by::<O, _>(&keys, &dir).unwrap() {
             let n = if key == "a" { 3 } else { 2 };
             check_none(&part);
             part.close().unwrap();
-            assert_eq!(sizes::<O>(&dir.join(format!("{key}.h5ad"))), [n, 3]);
+            assert_eq!(sizes::<O>(&dir.join(format!("{key}.{suffix}"))), [n, 3]);
         }
 
         // Files from older versions

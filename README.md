@@ -69,7 +69,12 @@ x = adata.X[:]
 mem = adata.to_memory(partial=["X", "obs", "var"])
 ```
 
-Current Python bindings are centered on backed HDF5/`.h5ad` workflows. Use the Rust API directly for the full set of Rust backend features, including object-store Zarr workflows.
+Zarr stores work the same way, on disk and in object stores. Credentials, region and endpoint are read from the `AWS_*` environment variables.
+
+```python
+adata = ad.read("s3://bucket/data.zarr", backed="r")
+adata.write("data.zarr")
+```
 
 ## Installation
 

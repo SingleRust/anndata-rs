@@ -14,7 +14,7 @@ from anndata_rs import AnnData, concat
 # h5py needs the Blosc filter to read what the HDF5 backend writes (importing already does this)
 hdf5plugin.register()
 
-BACKENDS = ["hdf5"]
+BACKENDS = ["hdf5", "zarr"]
 
 
 def h5ad(dir=Path("./")):

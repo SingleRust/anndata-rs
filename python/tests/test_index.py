@@ -12,7 +12,7 @@ from scipy.sparse import csc_matrix, csr_matrix, issparse
 
 from anndata_rs import AnnData, AnnDataSet
 
-BACKENDS = ["hdf5"]
+BACKENDS = ["hdf5", "zarr"]
 
 
 def h5ad(dir=Path("./")):

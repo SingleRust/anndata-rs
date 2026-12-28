@@ -273,7 +273,7 @@ pub fn concat<'py>(
 ///     Backend to use for writing the output file.
 /// sorted
 ///     If true, the input matrix is assumed to be sorted by rows.
-///     Sorted input matrix can be read faster.
+///     With `file`, this needs less memory, as the output is written while reading.
 #[pyfunction]
 #[pyo3(
     signature = (mtx_file, *, obs_names=None, var_names=None, file=None, backend=None, sorted=false),

@@ -120,12 +120,23 @@ impl Backend for Zarr {
     }
 }
 
-static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("Failed to create tokio runtime")
-});
+/// Forked processes have no threads, so they get a new one.
+struct ProcessRuntime(PerProcess<tokio::runtime::Runtime>);
+
+impl Deref for ProcessRuntime {
+    type Target = tokio::runtime::Runtime;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("Failed to create tokio runtime")
+        })
+    }
+}
+
+static RUNTIME: ProcessRuntime = ProcessRuntime(PerProcess::new());
 
 struct TokioBlockOn;
 impl AsyncToSyncBlockOn for TokioBlockOn {

@@ -828,3 +828,46 @@ fn test_memory() {
     check(&store, "x", &array, &[rows.into(), SelectInfoElem::full()]);
     bytes(SMALL.unread_bytes + SMALL.read_bytes + 2 * slack);
 }
+
+/// Forks need new connections and threads.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_forked_process() {
+    let objects = Arc::new(Objects::default());
+    let array = random_array(&mut StdRng::seed_from_u64(0), &[1000]);
+    let store = open(&objects, LIMITS);
+    create(&store, "x", "shards", &array, &[10], &[100]);
+    check(&store, "x", &array, &[SelectInfoElem::full()]);
+    let dataset = store.open_dataset("x").unwrap();
+
+    let works_in_fork = || {
+        // SAFETY: the child exits below.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "failed to fork");
+        if child == 0 {
+            // SAFETY: ends the process, after 5 s at the latest.
+            unsafe { libc::alarm(5) };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let errors = [
+                    dataset.read_array::<i32, IxDyn>().unwrap_err(),
+                    store.new_group("new").err().unwrap(),
+                    store.delete("x").unwrap_err(),
+                ];
+                for error in errors {
+                    assert!(format!("{error:#}").contains("before a fork"), "{error:#}");
+                }
+                let store = open(&objects, LIMITS);
+                check(&store, "x", &array, &[SelectInfoElem::full()]);
+            }));
+            // SAFETY: ends the process.
+            unsafe { libc::_exit(i32::from(result.is_err())) }
+        }
+        let mut status = 0;
+        // SAFETY: `child` was started above.
+        unsafe { libc::waitpid(child, &raw mut status, 0) };
+        status == 0
+    };
+    // Retry: other tests may hold a lock during the fork.
+    assert!((0..5).any(|_| works_in_fork()));
+    check(&store, "x", &array, &[SelectInfoElem::full()]);
+}

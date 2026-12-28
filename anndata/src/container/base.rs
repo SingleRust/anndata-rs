@@ -1,5 +1,7 @@
 use crate::{
-    backend::{AttributeOp, Backend, DataContainer, DataType, GroupOp, run_on_elements},
+    backend::{
+        AttributeOp, Backend, DataContainer, DataType, GroupOp, run_isolated, run_on_elements,
+    },
     data::index::VecVecIndex,
     data::*,
 };
@@ -809,13 +811,15 @@ impl<B: Backend> StackedDataFrame<B> {
             };
             Some(select())
         };
-        let mut df = self
+        let df = self
             .elems
             .iter()
             .enumerate()
             .filter_map(select_part)
             .process_results(|dfs| <DataFrame as Stackable>::vstack(dfs))??;
-        df.rechunk_mut_par();
+        // `rechunk_mut_par` uses the thread pool of polars, which hangs in forked processes.
+        let columns = run_isolated(|| df.columns().par_iter().map(Column::rechunk).collect());
+        let df = DataFrame::new(df.height(), columns)?;
         match mapping {
             Some(m) => Selectable::select_axis(&df, 0, SelectInfoElem::from(reverse_mapping(m))),
             None => Ok(df),

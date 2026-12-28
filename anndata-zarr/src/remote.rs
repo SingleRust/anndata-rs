@@ -508,10 +508,13 @@ fn to_requests(mut ranges: Vec<Request>, limits: Limits) -> Vec<Request> {
     requests
 }
 
+type SyncStore = AsyncToSyncStorageAdapter<AsyncObjectStore<Arc<dyn ObjectStore>>, TokioBlockOn>;
+
 pub(crate) struct RemoteStore {
+    /// Requests and connections do not work in a fork of this process.
+    process: u32,
     shared: Arc<Shared>,
-    /// For everything but reads.
-    store: AsyncToSyncStorageAdapter<AsyncObjectStore<Arc<dyn ObjectStore>>, TokioBlockOn>,
+    store: SyncStore,
 }
 
 impl RemoteStore {
@@ -524,6 +527,7 @@ impl RemoteStore {
         let mut state = State::new(limits);
         state.can_list = can_list;
         Self {
+            process: std::process::id(),
             shared: Arc::new(Shared {
                 limits,
                 objects,
@@ -535,7 +539,24 @@ impl RemoteStore {
         }
     }
 
+    fn check_process(&self) -> Result<(), StorageError> {
+        if self.process == std::process::id() {
+            Ok(())
+        } else {
+            Err(other(
+                "remote stores opened before a fork cannot be used in the forked process, \
+                 open the store again there",
+            ))
+        }
+    }
+
+    /// For everything but reads.
+    fn store(&self) -> Result<&SyncStore, StorageError> {
+        self.check_process().map(|()| &self.store)
+    }
+
     fn read(&self, key: &StoreKey, part: &Part) -> Result<MaybeBytes, StorageError> {
+        self.check_process()?;
         let mut state = self.shared.lock();
         let task = loop {
             if let Some(bytes) = state.read(key, part) {
@@ -639,6 +660,7 @@ impl RemoteStore {
 
     /// `zarr.json`, `.zgroup`, ...
     fn metadata(&self, key: &StoreKey) -> Result<MaybeBytes, StorageError> {
+        self.check_process()?;
         let (folder, name) = key.as_str().rsplit_once('/').unwrap_or(("", key.as_str()));
         let is_in_root = !folder.is_empty() && !folder.contains('/');
         let state = self.shared.lock();
@@ -687,10 +709,11 @@ impl RemoteStore {
     fn write<T>(
         &self,
         is_changed: impl Fn(&StoreKey) -> bool,
-        write: impl FnOnce() -> Result<T, StorageError>,
+        write: impl FnOnce(&SyncStore) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
+        let store = self.store()?;
         self.shared.lock().forget(&is_changed);
-        let result = write();
+        let result = write(store);
         let mut state = self.shared.lock();
         state.forget(is_changed);
         state.root = None;
@@ -907,6 +930,7 @@ impl ZarrDataset {
         S: AsRef<SelectInfoElem>,
         D: Dimension,
     {
+        remote.check_process()?;
         let bounds = SelectInfoBounds::new(&selection, &self.shape())?;
         let mut shape = bounds.out_shape().as_ref().to_vec();
         if shape.is_empty() {
@@ -1026,6 +1050,7 @@ impl ZarrGroup {
     where
         S: AsRef<SelectInfoElem>,
     {
+        remote.check_process()?;
         let attributes = self.group.attributes();
         let axis = match attributes.get("encoding-type").and_then(Value::as_str) {
             Some("csr_matrix") => 0,
@@ -1101,7 +1126,7 @@ impl ReadableStorageTraits for RemoteStore {
     }
 
     fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
-        self.store.size_key(key)
+        self.store()?.size_key(key)
     }
 
     fn supports_get_partial(&self) -> bool {
@@ -1111,7 +1136,7 @@ impl ReadableStorageTraits for RemoteStore {
 
 impl WritableStorageTraits for RemoteStore {
     fn set(&self, key: &StoreKey, value: Bytes) -> Result<(), StorageError> {
-        self.write(|x| x == key, || self.store.set(key, value))
+        self.write(|x| x == key, |store| store.set(key, value))
     }
 
     fn set_partial_many(
@@ -1121,16 +1146,16 @@ impl WritableStorageTraits for RemoteStore {
     ) -> Result<(), StorageError> {
         self.write(
             |x| x == key,
-            || self.store.set_partial_many(key, offset_values),
+            |store| store.set_partial_many(key, offset_values),
         )
     }
 
     fn erase(&self, key: &StoreKey) -> Result<(), StorageError> {
-        self.write(|x| x == key, || self.store.erase(key))
+        self.write(|x| x == key, |store| store.erase(key))
     }
 
     fn erase_prefix(&self, prefix: &StorePrefix) -> Result<(), StorageError> {
-        self.write(|x| x.has_prefix(prefix), || self.store.erase_prefix(prefix))
+        self.write(|x| x.has_prefix(prefix), |store| store.erase_prefix(prefix))
     }
 
     fn supports_set_partial(&self) -> bool {
@@ -1140,19 +1165,19 @@ impl WritableStorageTraits for RemoteStore {
 
 impl ListableStorageTraits for RemoteStore {
     fn list(&self) -> Result<StoreKeys, StorageError> {
-        self.store.list()
+        self.store()?.list()
     }
 
     fn list_prefix(&self, prefix: &StorePrefix) -> Result<StoreKeys, StorageError> {
-        self.store.list_prefix(prefix)
+        self.store()?.list_prefix(prefix)
     }
 
     fn list_dir(&self, prefix: &StorePrefix) -> Result<StoreKeysPrefixes, StorageError> {
-        self.store.list_dir(prefix)
+        self.store()?.list_dir(prefix)
     }
 
     fn size_prefix(&self, prefix: &StorePrefix) -> Result<u64, StorageError> {
-        self.store.size_prefix(prefix)
+        self.store()?.size_prefix(prefix)
     }
 }
 

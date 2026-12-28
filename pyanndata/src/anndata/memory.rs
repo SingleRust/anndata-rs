@@ -13,12 +13,29 @@ use anyhow::{Result, bail};
 use polars::prelude::DataFrame;
 use pyo3::exceptions::{PyKeyError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::IntoPyDict;
+use pyo3::types::{IntoPyDict, PyDict};
 use pyo3_polars::PyDataFrame;
 use std::collections::HashSet;
 
 use super::{copy_axis_arrays, copy_uns};
 use std::ops::Deref;
+
+/// Like `DataFrame.to_pandas`, which uses the thread pool of polars and hangs in forked processes.
+fn to_pandas<'py>(df: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let py = df.py();
+    let columns = PyDict::new(py);
+    for column in df.call_method0("get_columns")?.try_iter()? {
+        let column = column?;
+        columns.set_item(column.getattr("name")?, column.call_method0("to_arrow")?)?;
+    }
+    if columns.is_empty() {
+        return df.call_method0("to_pandas");
+    }
+    let options = [("date_as_object", false)].into_py_dict(py)?;
+    py.import("pyarrow")?
+        .call_method1("table", (columns,))?
+        .call_method("to_pandas", (), Some(&options))
+}
 
 pub struct PyAnnData<'py>(Bound<'py, PyAny>);
 
@@ -274,9 +291,7 @@ impl<'py> AnnDataOp for PyAnnData<'py> {
         let py = self.py();
         let is_empty = obs.height() == 0 || obs.width() == 0;
         let index = self.getattr("obs")?.getattr("index")?;
-        let mut df = PyDataFrame(obs)
-            .into_pyobject(py)?
-            .call_method0("to_pandas")?;
+        let mut df = to_pandas(&PyDataFrame(obs).into_pyobject(py)?)?;
 
         if is_empty {
             df = df.call_method1("reindex", (index,))?;
@@ -292,9 +307,7 @@ impl<'py> AnnDataOp for PyAnnData<'py> {
         let py = self.py();
         let is_empty = var.height() == 0 || var.width() == 0;
         let index = self.getattr("var")?.getattr("index")?;
-        let mut df = PyDataFrame(var)
-            .into_pyobject(py)?
-            .call_method0("to_pandas")?;
+        let mut df = to_pandas(&PyDataFrame(var).into_pyobject(py)?)?;
 
         if is_empty {
             df = df.call_method1("reindex", (index,))?;
@@ -509,7 +522,7 @@ impl<'py> ElemCollectionOp for ElemCollection<'py> {
         let py = self.0.py();
         let d = PyData::from(data.into()).into_pyobject(py)?.into_any();
         let new_d = if isinstance_of_polars(&d)? {
-            d.call_method0("to_pandas")?
+            to_pandas(&d)?
         } else {
             d
         };
@@ -556,7 +569,7 @@ impl<'py> AxisArraysOp for AxisArrays<'py> {
         }
         let d = PyArrayData::from(data).into_pyobject(py)?.into_any();
         let new_d = if isinstance_of_polars(&d)? {
-            let df = d.call_method0("to_pandas")?;
+            let df = to_pandas(&d)?;
             // Python requires matching row names
             let names = if self.axis == 1 {
                 "var_names"

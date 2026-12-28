@@ -241,6 +241,27 @@ fn test_iterator() {
     });
 }
 
+/// Rows of a file with names only are kept.
+#[test]
+fn test_concat_without_columns() {
+    use polars::prelude::{Column, DataFrame};
+    with_tmp_dir(|dir| {
+        let [first, second, output] = ["first", "second", "output"]
+            .map(|name| AnnData::<H5>::new(dir.join(name).with_extension("h5ad")).unwrap());
+        let names = ["o1", "o2"].map(String::from).to_vec();
+        first.set_obs_names(names.into()).unwrap();
+        second.set_obs_names(vec!["o3".into()].into()).unwrap();
+        second
+            .set_obs(DataFrame::new(1, vec![Column::new("n".into(), [7_i64])]).unwrap())
+            .unwrap();
+
+        concat::<_, _, String>(&[first, second], JoinType::Outer, None, None, &output).unwrap();
+        let expected = Column::new("n".into(), [None, None, Some(7_i64)]);
+        let obs = output.read_obs().unwrap();
+        assert!(obs.column("n").unwrap().equals_missing(&expected));
+    });
+}
+
 #[test]
 fn test_concat_sparse_outer() {
     with_tmp_dir(|dir| {

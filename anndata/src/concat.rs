@@ -2,6 +2,7 @@ use crate::data::utils::array_major_minor_index_default;
 use crate::data::utils::to_usize;
 use crate::data::{
     ArrayData, Data, DataFrameIndex, DynArray, DynIndSparseMatrix, DynSparseMatrix, Element,
+    Stackable,
 };
 use crate::{AnnDataOp, ArrayElemOp, AxisArraysOp, ElemCollectionOp, HasShape};
 use anyhow::{Context, Result, bail, ensure};
@@ -11,7 +12,8 @@ use log::warn;
 use mitsein::slice1::Slice1;
 use polars::chunked_array::builder::CategoricalChunkedBuilder;
 use polars::frame::DataFrame;
-use polars::prelude::{AnyValue, Categorical32Type, Column, DataType, IntoLazy, NamedFrom};
+use polars::functions::concat_df_diagonal;
+use polars::prelude::{AnyValue, Categorical32Type, Column, DataType, NamedFrom};
 use polars::series::{IntoSeries, Series};
 use sprs::{CsMatI, SpIndex};
 
@@ -118,13 +120,11 @@ fn concat_obs<A: AnnDataOp, O: AnnDataOp, S: ToString>(
             df.insert_column(0, s.into())?;
         }
     }
-    let dfs = dfs.into_iter().map(IntoLazy::lazy).collect::<Vec<_>>();
-    let mut args = polars::prelude::UnionArgs::default();
-    match join {
-        JoinType::Inner => args.diagonal = false,
-        JoinType::Outer => args.diagonal = true,
-    }
-    let df_obs = polars::prelude::concat(&dfs, args)?.collect()?;
+    // Not lazy, which uses the thread pool of polars and hangs in forked processes.
+    let df_obs = match join {
+        JoinType::Inner => Stackable::vstack(dfs.into_iter())?,
+        JoinType::Outer => concat_df_diagonal(&dfs)?,
+    };
     out.set_obs(df_obs)?;
     Ok(())
 }

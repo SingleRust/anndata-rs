@@ -91,8 +91,6 @@ struct Wanted {
     part: Part,
     /// Expected number of reads.
     n_reads: usize,
-    /// Rows of the array in it.
-    rows: Range<u64>,
 }
 
 /// Bytes, and the expected number of reads. All bytes: [`FULL`].
@@ -539,7 +537,7 @@ impl RemoteStore {
         }
     }
 
-    fn check_process(&self) -> Result<(), StorageError> {
+    pub(super) fn check_process(&self) -> Result<(), StorageError> {
         if self.process == std::process::id() {
             Ok(())
         } else {
@@ -680,7 +678,6 @@ impl RemoteStore {
                 key,
                 part: Part::Full,
                 n_reads: 1,
-                rows: 0..0,
             });
             drop(self.load(keys.collect()));
         }
@@ -787,7 +784,6 @@ impl ZarrDataset {
                     key,
                     part: Part::Full,
                     n_reads,
-                    rows: bounds.to_ranges()[0].clone(),
                 });
             }
         }
@@ -804,7 +800,6 @@ impl ZarrDataset {
                 key: x.0.clone(),
                 part: index.clone(),
                 n_reads: 1,
-                rows: 0..0,
             });
             RemoteStore::wait(remote.load(indexes.collect()))?;
             let grid = array.subchunk_grid();
@@ -814,12 +809,10 @@ impl ZarrDataset {
                     if let Some(ByteRange::FromStart(start, Some(n))) =
                         array.subchunk_byte_range(&self.cache, i)?
                     {
-                        let first = i[0] * chunk[0].get();
                         wanted.push(Wanted {
                             key: key.clone(),
                             part: Part::Range(start..start.saturating_add(n)),
                             n_reads: 1,
-                            rows: first..first + chunk[0].get(),
                         });
                     }
                 }
@@ -1002,13 +995,7 @@ impl ZarrDataset {
         let mut bytes = 0;
         for piece in runs.into_iter().flat_map(|x| split(x, max)) {
             bytes += (piece.end - piece.start) * self.item_bytes();
-            let mut wanted = self.wanted(remote, &ArraySubset::new_with_ranges(&[piece]))?;
-            for x in &mut wanted {
-                // One read per range
-                let start = ranges.partition_point(|y| y.end <= x.rows.start);
-                let end = ranges.partition_point(|y| y.start < x.rows.end);
-                x.n_reads = x.n_reads - 1 + end.saturating_sub(start);
-            }
+            let wanted = self.wanted(remote, &ArraySubset::new_with_ranges(&[piece]))?;
             let is_first = bytes <= 2 * limits.piece_bytes;
             if is_first { &mut now } else { &mut later }.extend(wanted);
         }
@@ -1182,4 +1169,4 @@ impl ListableStorageTraits for RemoteStore {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

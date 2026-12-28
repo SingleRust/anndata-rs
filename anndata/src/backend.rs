@@ -11,11 +11,13 @@ pub use pool::{PerProcess, run_isolated};
 
 use anyhow::{Result, bail, ensure};
 use core::fmt::{Debug, Formatter};
-use ndarray::{Array, CowArray, Dimension, Ix0, IxDyn, arr0};
+use ndarray::{Array, CowArray, Dimension, Ix0, Ix1, IxDyn, arr0};
+use rayon::prelude::*;
 use serde::Deserialize;
 pub use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 /// The error of [`GroupOp::open_group`] and [`GroupOp::open_dataset`],
@@ -466,6 +468,19 @@ pub trait DatasetOp<B: Backend + ?Sized> {
         Ok(Array::from_shape_vec(out_shape.as_ref(), data)?.into_dimensionality()?)
     }
 
+    /// Read ranges of a 1D dataset, one after the other, converting to `T`.
+    /// They can overlap, and be in any order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a range is out of bounds, the backend fails to read, or the data cannot be converted to `T`.
+    fn read_ranges_cast<T: BackendData>(&self, ranges: &[Range<usize>]) -> Result<Vec<T>>
+    where
+        Self: Sized + Sync,
+    {
+        read_each_range(self, ranges)
+    }
+
     /// Read the whole dataset.
     ///
     /// # Errors
@@ -522,6 +537,33 @@ pub trait DatasetOp<B: Backend + ?Sized> {
         let ndim = arr.ndim();
         self.write_array_slice(arr, SelectInfo::full_slice(ndim).as_ref())
     }
+}
+
+/// For backends without a faster way to read many ranges.
+///
+/// # Errors
+///
+/// Returns an error if a range is out of bounds, the backend fails to read, or the data cannot be converted to `T`.
+pub fn read_each_range<B, D, T>(dataset: &D, ranges: &[Range<usize>]) -> Result<Vec<T>>
+where
+    B: Backend + ?Sized,
+    D: DatasetOp<B> + Sync,
+    T: BackendData,
+{
+    let read = |range: &Range<usize>| {
+        let range = [SelectInfoElem::from(range.clone())];
+        let items = dataset.read_array_slice_cast::<T, Ix1, _>(&range)?;
+        anyhow::Ok(items.into_raw_vec_and_offset().0)
+    };
+    if let [range] = ranges {
+        return read(range);
+    }
+    let parts: Vec<Vec<T>> = run_isolated(|| ranges.par_iter().map(read).collect::<Result<_>>())?;
+    let mut items = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+    for part in parts {
+        items.extend(part);
+    }
+    Ok(items)
 }
 
 #[derive(Default)]

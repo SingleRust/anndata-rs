@@ -52,6 +52,23 @@ pub(super) fn read_indices_slice<
         .0)
 }
 
+/// Same for ranges, one after the other.
+fn read_indices_ranges<
+    B: Backend,
+    D: DatasetOp<B> + Sync,
+    T: BackendData + SpIndex + num::FromPrimitive,
+>(
+    dataset: &D,
+    ranges: &[Range<usize>],
+) -> anyhow::Result<Vec<T>> {
+    let dtype = dataset.dtype()?;
+    ensure!(
+        dtype.is_integer(),
+        "Unsupported index type {dtype}, expected integers"
+    );
+    dataset.read_ranges_cast(ranges)
+}
+
 /// Smaller matrices are checked on the calling thread.
 const MIN_PARALLEL_NNZ: usize = 128 * 1024;
 
@@ -809,57 +826,46 @@ fn read_major<B: Backend, N: BackendData, T: BackendData + SpIndex + num::FromPr
     shape: (usize, usize),
     selected: &SelectInfoElemBounds<'_>,
 ) -> anyhow::Result<CompressedParts<N, T>> {
-    type Run<N, T> = (Vec<u64>, Vec<T>, Vec<N>);
-
     let group = container.as_group()?;
     let indptr_ds = group.open_dataset("indptr")?;
     let data_ds = group.open_dataset("data")?;
     let indices_ds = group.open_dataset("indices")?;
 
-    let read_run = |&(start, end): &(usize, usize)| -> anyhow::Result<Run<N, T>> {
-        let rows = [SelectInfoElem::from(start..end + 1)];
-        let mut indptr: Vec<u64> = read_indices_slice::<B, _, _, _>(&indptr_ds, &rows)?;
-        let (&first, &last) = indptr.first().zip(indptr.last()).context("empty indptr")?;
+    let n_selected = selected.len();
+    let mut rows = selected.to_ranges();
+    for x in &mut rows {
+        x.end += 1;
+    }
+    let offsets: Vec<u64> = read_indices_ranges::<B, _, _>(&indptr_ds, &rows)?;
+
+    // Invalid offsets are caught later.
+    let mut indptr = Vec::with_capacity(n_selected + 1);
+    indptr.push(0);
+    let mut nonzeros = Vec::with_capacity(rows.len());
+    let (mut rest, mut nnz) = (offsets.as_slice(), 0_u64);
+    for rows in rows {
+        let (run, others) = rest
+            .split_at_checked(rows.len())
+            .context("missing indptr values")?;
+        rest = others;
+        let (&first, &last) = run.first().zip(run.last()).context("empty indptr")?;
         if last < first {
             bail!("indptr values are not sorted");
         }
-        // Invalid offsets are caught later.
-        for x in &mut indptr {
-            *x = x.wrapping_sub(first);
-        }
+        let offsets = run[1..].iter();
+        indptr.extend(offsets.map(|x| nnz.wrapping_add(x.wrapping_sub(first))));
+        nonzeros.push(to_usize(first)..to_usize(last));
+        nnz += last - first;
+    }
 
-        let nonzeros = [SelectInfoElem::from(to_usize(first)..to_usize(last))];
-        let read_data = || data_ds.read_array_slice_cast::<N, Ix1, _>(&nonzeros);
-        let read_indices = || read_indices_slice::<B, _, T, _>(&indices_ds, &nonzeros);
-        let (data, indices) = if to_usize(last - first) < MIN_PARALLEL_NNZ {
-            (read_data(), read_indices())
-        } else {
-            run_isolated(|| rayon::join(read_data, read_indices))
-        };
-        Ok((indptr, indices?, data?.into_raw_vec_and_offset().0))
-    };
-
-    let (n_selected, runs) = contiguous_runs(selected);
-    let (indptr, indices, data) = if let [run] = runs.as_slice() {
-        read_run(run)?
+    let read_data = || data_ds.read_ranges_cast::<N>(&nonzeros);
+    let read_indices = || read_indices_ranges::<B, _, T>(&indices_ds, &nonzeros);
+    let (data, indices) = if to_usize(nnz) < MIN_PARALLEL_NNZ {
+        (read_data(), read_indices())
     } else {
-        let parts = run_isolated(|| {
-            runs.par_iter()
-                .map(read_run)
-                .collect::<anyhow::Result<Vec<_>>>()
-        })?;
-        let nnz = parts.iter().map(|(_, indices, _)| indices.len()).sum();
-        let mut indptr = Vec::with_capacity(n_selected + 1);
-        let (mut indices, mut data) = (Vec::with_capacity(nnz), Vec::with_capacity(nnz));
-        indptr.push(0);
-        for (offsets, run_indices, run_data) in parts {
-            let nnz = indices.len() as u64;
-            indptr.extend(offsets[1..].iter().map(|x| nnz.wrapping_add(*x)));
-            indices.extend(run_indices);
-            data.extend(run_data);
-        }
-        (indptr, indices, data)
+        run_isolated(|| rayon::join(read_data, read_indices))
     };
+    let (data, indices) = (data?, indices?);
 
     let shape = match storage {
         CompressedStorage::CSR => (n_selected, shape.1),
@@ -932,39 +938,6 @@ impl<N: BackendData, T: BackendData + SpIndex + ToPrimitive + num::Integer + num
             res.try_select(&minor_only)
         }
     }
-}
-
-fn contiguous_runs(bounds: &SelectInfoElemBounds<'_>) -> (usize, Vec<(usize, usize)>) {
-    if let SelectInfoElemBounds::Slice(slice) = bounds
-        && slice.step == 1
-    {
-        let len = slice.end - slice.start;
-        let runs = if len == 0 {
-            Vec::new()
-        } else {
-            vec![(slice.start, slice.end)]
-        };
-        return (len, runs);
-    }
-
-    let mut indices = bounds.iter();
-    let len = indices.len();
-    let Some(mut start) = indices.next() else {
-        return (0, Vec::new());
-    };
-    let mut prev = start;
-    let mut runs = Vec::new();
-    for idx in indices {
-        if idx == prev + 1 {
-            prev = idx;
-        } else {
-            runs.push((start, prev + 1));
-            start = idx;
-            prev = idx;
-        }
-    }
-    runs.push((start, prev + 1));
-    (len, runs)
 }
 
 impl<N: BackendData, T: BackendData + SpIndex> WritableArray for &CsMatI<N, T, u64> {}

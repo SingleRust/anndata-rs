@@ -340,7 +340,7 @@ fn read_numeric<T: H5Type + bytemuck::Pod, D: Dimension>(
             if rows.len() == dataset.shape()[0] {
                 direct::read(dataset, &from.state)
             } else {
-                direct::read_rows(dataset, &from.state, rows)
+                direct::read_rows(dataset, &from.state, &[rows])
             }
         });
         if let Some(arr) = direct.or_else(|| direct::read_large(dataset, select.clone())) {
@@ -350,6 +350,29 @@ fn read_numeric<T: H5Type + bytemuck::Pod, D: Dimension>(
     #[cfg(not(unix))]
     let _ = rows;
     Ok(dataset.read_slice::<T, _, D>(select)?)
+}
+
+/// Read ranges of whole rows, one after the other. `None`: not possible, or few bytes.
+#[cfg(unix)]
+fn read_row_ranges(from: &H5Dataset, rows: &[Range<usize>]) -> Option<DynArray> {
+    macro_rules! read {
+        ($ty:ty) => {
+            direct::read_rows::<$ty, IxDyn>(&from.dataset, &from.state, rows).map(Into::into)
+        };
+    }
+    match from.dtype().ok()? {
+        ScalarType::I8 => read!(i8),
+        ScalarType::I16 => read!(i16),
+        ScalarType::I32 => read!(i32),
+        ScalarType::I64 => read!(i64),
+        ScalarType::U8 => read!(u8),
+        ScalarType::U16 => read!(u16),
+        ScalarType::U32 => read!(u32),
+        ScalarType::U64 => read!(u64),
+        ScalarType::F32 => read!(f32),
+        ScalarType::F64 => read!(f64),
+        ScalarType::Bool | ScalarType::String => None,
+    }
 }
 
 /// The selected rows, if consecutive and complete.
@@ -420,6 +443,16 @@ impl DatasetOp<H5> for H5Dataset {
             SelectInfoElemBounds::Index(_) => true,
             SelectInfoElemBounds::Slice(s) => s.step < 0,
         }) {
+            #[cfg(unix)]
+            if self.dtype()? == T::DTYPE
+                && bounds.as_ref()[1..]
+                    .iter()
+                    .zip(&shape.as_ref()[1..])
+                    .all(|(x, n)| x.is_full(*n))
+                && let Some(arr) = read_row_ranges(self, &bounds.as_ref()[0].to_ranges())
+            {
+                return Ok(T::from_dyn_arr(arr)?.into_dimensionality::<D>()?);
+            }
             let (mut picks, mut inverted) = (Vec::new(), Vec::new());
             let hyperslab: Vec<SelectInfoElem> = bounds
                 .iter()
@@ -501,6 +534,18 @@ impl DatasetOp<H5> for H5Dataset {
         T::from_dyn_arr(arr)?
             .into_dimensionality::<D>()
             .map_err(Into::into)
+    }
+
+    #[cfg(unix)]
+    fn read_ranges_cast<T: BackendData>(&self, ranges: &[Range<usize>]) -> Result<Vec<T>> {
+        // Other types are converted in blocks
+        if (ranges.len() > 1 || self.dtype()? == T::DTYPE)
+            && self.shape().ndim() == 1
+            && let Some(arr) = read_row_ranges(self, ranges)
+        {
+            return Ok(T::from_dyn_arr(arr)?.into_raw_vec_and_offset().0);
+        }
+        read_each_range(self, ranges)
     }
 
     fn write_array_slice<S, T, D>(&self, data: CowArray<'_, T, D>, selection: &[S]) -> Result<()>

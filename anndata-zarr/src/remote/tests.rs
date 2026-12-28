@@ -170,14 +170,14 @@ fn upload(folder: &std::path::Path, objects: &Objects) {
     }
 }
 
-fn set(store: &ZarrStore, key: &str, value: &Value) {
+pub(crate) fn set(store: &ZarrStore, key: &str, value: &Value) {
     let value = value.to_string().into_bytes();
     store
         .set(&StoreKey::new(key).unwrap(), value.into())
         .unwrap();
 }
 
-const LAYOUTS: [&str; 8] = [
+pub(crate) const LAYOUTS: [&str; 10] = [
     "shards",
     "shards_raw",
     "index_first",
@@ -186,6 +186,8 @@ const LAYOUTS: [&str; 8] = [
     "v2",
     "v2_raw",
     "outer_codec",
+    "transposed_in_shards",
+    "transposed_shards",
 ];
 
 /// Write an array the way `layout` says, `shard` is a multiple of `chunk`.
@@ -212,10 +214,16 @@ fn create(
     } else {
         let bytes = r#"{"name": "bytes", "configuration": {"endian": "little"}}"#;
         let zstd = r#"{"name": "zstd", "configuration": {"level": 3, "checksum": false}}"#;
-        let inner = if layout == "shards_raw" {
-            bytes.into()
-        } else {
-            format!("{bytes}, {zstd}")
+        let order: Vec<usize> = (0..array.ndim()).rev().collect();
+        let transpose =
+            format!(r#"{{"name": "transpose", "configuration": {{"order": {order:?}}}}}"#);
+        let inner = match layout {
+            "shards_raw" => bytes.into(),
+            "transposed_in_shards" => {
+                let bytes = bytes.replace("little", "big");
+                format!(r#"{transpose}, {bytes}, {zstd}, {{"name": "crc32c"}}"#)
+            }
+            _ => format!("{bytes}, {zstd}"),
         };
         let place = if layout == "index_first" {
             "start"
@@ -231,6 +239,13 @@ fn create(
             "chunks" => (chunk, format!("{bytes}, {zstd}")),
             "chunks_raw" => (chunk, bytes.to_owned()),
             "outer_codec" => (shard, format!("{sharding}, {zstd}")),
+            "transposed_shards" => {
+                // The shard is transposed before it is cut
+                let turned: Vec<usize> = chunk.iter().rev().copied().collect();
+                let cut = |x: &[usize]| format!(r#""chunk_shape": {x:?}"#);
+                let sharding = sharding.replace(&cut(chunk), &cut(&turned));
+                (shard, format!("{transpose}, {sharding}"))
+            }
             _ => (shard, sharding),
         };
         let shape = array.shape();
@@ -266,7 +281,7 @@ fn random_array(rng: &mut StdRng, shape: &[usize]) -> ArrayD<i32> {
     ArrayD::from_shape_vec(shape, data.collect()).unwrap()
 }
 
-fn random_selection(rng: &mut StdRng, size: usize) -> SelectInfoElem {
+pub(crate) fn random_selection(rng: &mut StdRng, size: usize) -> SelectInfoElem {
     let n = rng.random_range(0..=size.min(40));
     let mut picked: Vec<usize> = (0..n).map(|_| rng.random_range(0..size)).collect();
     let (a, b) = (rng.random_range(0..=size), rng.random_range(0..=size));
@@ -288,7 +303,12 @@ fn random_selection(rng: &mut StdRng, size: usize) -> SelectInfoElem {
     }
 }
 
-fn check(store: &ZarrStore, name: &str, array: &ArrayD<i32>, selection: &[SelectInfoElem]) {
+pub(crate) fn check(
+    store: &ZarrStore,
+    name: &str,
+    array: &ArrayD<i32>,
+    selection: &[SelectInfoElem],
+) {
     let dataset = store.open_dataset(name).unwrap();
     let found: ArrayD<i32> = dataset.read_array_slice(selection).unwrap();
     let expected: ArrayD<i32> = select(array.view(), selection).unwrap();
@@ -299,7 +319,12 @@ fn check(store: &ZarrStore, name: &str, array: &ArrayD<i32>, selection: &[Select
     );
 }
 
-fn random_case(rng: &mut StdRng, layout: &str, store: &ZarrStore, name: &str) -> ArrayD<i32> {
+pub(crate) fn random_case(
+    rng: &mut StdRng,
+    layout: &str,
+    store: &ZarrStore,
+    name: &str,
+) -> ArrayD<i32> {
     let (mut shape, mut chunk, mut shard) = (vec![], vec![], vec![]);
     for max in [[4000_usize, 1, 1], [300, 20, 1], [60, 12, 8]][rng.random_range(0..3)] {
         if max > 1 {

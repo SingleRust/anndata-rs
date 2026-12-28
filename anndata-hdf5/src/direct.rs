@@ -3,6 +3,10 @@
 //! - HDF5 only gives the chunk locations.
 //! - Chunks are read and decoded in parallel, into the output buffer.
 //! - `None` means unsupported, failed or changed meanwhile: use `H5Dread`.
+#![allow(
+    clippy::single_range_in_vec_init,
+    reason = "a list of row ranges, often only one"
+)]
 
 use std::any::TypeId;
 use std::fs::File;
@@ -33,6 +37,8 @@ const MIN_BYTES: usize = 64 * 1024;
 const MIN_STRINGS: usize = 256;
 /// Bytes per task in a contiguous dataset.
 const CONTIGUOUS_BLOCK: usize = 1024 * 1024;
+/// Picked rows closer than this are one read.
+const MAX_GAP: usize = 16 * 1024;
 /// Largest read without other threads, unless it has to be decoded.
 const SERIAL_BYTES: usize = 1024 * 1024;
 const SERIAL_BYTES_FILTERED: usize = 128 * 1024;
@@ -50,21 +56,22 @@ pub(crate) fn read<T: H5Type + Pod, D: Dimension>(
         return None;
     }
     let source = Source::locate(dataset, snapshot, TypeId::of::<T>(), size_of::<T>())?;
-    source.read(snapshot, 0..shape[0])
+    source.read(snapshot, &[0..shape[0]])
 }
 
-/// Read a range of rows. Chunk locations are kept for further reads.
+/// Read ranges of rows, one after the other. Chunk locations are kept for further reads.
 pub(crate) fn read_rows<T: H5Type + Pod, D: Dimension>(
     dataset: &Dataset,
     state: &DatasetState,
-    rows: Range<usize>,
+    rows: &[Range<usize>],
 ) -> Option<Array<T, D>> {
     let snapshot = state.snapshot()?;
+    let span = rows.iter().map(|x| x.start).min()?..rows.iter().map(|x| x.end).max()?;
     let source = state
         .found
         .lock()
         .ok()?
-        .source::<T>(dataset, snapshot, &rows)?;
+        .source::<T>(dataset, snapshot, &span)?;
     source.read(snapshot, rows)
 }
 
@@ -187,7 +194,7 @@ pub(crate) fn read_strings<D: Dimension>(
     }
     let source = Source::locate(dataset, snapshot, TypeId::of::<HeapRef>(), HeapRef::SIZE)?;
     let file = source.open(snapshot)?;
-    let refs: Vec<[u8; HeapRef::SIZE]> = source.read_vec(&file, 0..shape[0], len)?;
+    let refs: Vec<[u8; HeapRef::SIZE]> = source.read_vec(&file, &[0..shape[0]], len)?;
     let refs: Vec<HeapRef> = refs.iter().map(HeapRef::parse).collect::<Option<_>>()?;
 
     // By collection, to hold one at a time.
@@ -360,6 +367,16 @@ impl<'a> Output<'a> {
         }
     }
 
+    fn sub(&self, range: Range<usize>) -> Output<'_> {
+        assert!(range.start <= range.end && range.end <= self.len);
+        Output {
+            // SAFETY: within the slice.
+            start: unsafe { self.start.add(range.start) },
+            len: range.len(),
+            memory: PhantomData,
+        }
+    }
+
     /// # Safety
     /// Parts in use must not overlap.
     #[allow(clippy::mut_from_ref)]
@@ -484,13 +501,14 @@ impl Source {
     fn read<T: Pod, D: Dimension>(
         &self,
         snapshot: Snapshot,
-        rows: Range<usize>,
+        rows: &[Range<usize>],
     ) -> Option<Array<T, D>> {
-        if rows.is_empty() || rows.end > *self.shape.first()? {
+        let n = *self.shape.first()?;
+        if rows.iter().any(|x| x.start > x.end || x.end > n) {
             return None;
         }
         let mut shape = self.shape.clone();
-        shape[0] = rows.len();
+        shape[0] = rows.iter().map(ExactSizeIterator::len).sum();
         let len = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d))?;
         if len == 0 {
             return None;
@@ -502,8 +520,13 @@ impl Source {
             .ok()
     }
 
-    /// `rows` must not be empty and has `len` items.
-    fn read_vec<T: Pod>(&self, file: &OpenFile, rows: Range<usize>, len: usize) -> Option<Vec<T>> {
+    /// `rows` must not be empty and have `len` items.
+    fn read_vec<T: Pod>(
+        &self,
+        file: &OpenFile,
+        rows: &[Range<usize>],
+        len: usize,
+    ) -> Option<Vec<T>> {
         let mut data = Vec::with_capacity(len);
         let memory: &mut [MaybeUninit<T>] = &mut data.spare_capacity_mut()[..len];
         advise_huge_pages(memory);
@@ -520,9 +543,13 @@ impl Source {
     fn read_into(
         &self,
         file: &OpenFile,
-        rows: Range<usize>,
+        rows: &[Range<usize>],
         out: &mut [MaybeUninit<u8>],
     ) -> Option<()> {
+        let [rows] = rows else {
+            return self.pick_into(file, rows, out);
+        };
+        let rows = rows.clone();
         match &self.storage {
             Storage::Contiguous { offset } => {
                 let row_bytes = out.len() / rows.len();
@@ -541,6 +568,81 @@ impl Source {
             Storage::Chunked(chunks) => chunks.read_rows(file, rows, out),
         }
     }
+
+    /// Many ranges: read each place in the file once.
+    fn pick_into(
+        &self,
+        file: &OpenFile,
+        rows: &[Range<usize>],
+        out: &mut [MaybeUninit<u8>],
+    ) -> Option<()> {
+        let n_rows: usize = rows.iter().map(ExactSizeIterator::len).sum();
+        let row_bytes = out.len() / n_rows;
+        let out = Output::new(out);
+        let offset = match &self.storage {
+            Storage::Contiguous { offset } => *offset,
+            Storage::Chunked(chunks) => return chunks.pick_rows(file, rows, row_bytes, &out),
+        };
+
+        let picks = to_picks(rows, (CONTIGUOUS_BLOCK / row_bytes).max(1), row_bytes);
+        let mut parts: Vec<(Range<usize>, Range<usize>)> = Vec::new();
+        for (i, x) in picks.iter().enumerate() {
+            let (start, end) = (x.rows.start * row_bytes, x.rows.end * row_bytes);
+            match parts.last_mut() {
+                Some((bytes, picks))
+                    if start <= bytes.end + MAX_GAP && end <= bytes.start + CONTIGUOUS_BLOCK =>
+                {
+                    bytes.end = bytes.end.max(end);
+                    picks.end = i + 1;
+                }
+                _ => parts.push((start..end, i..i + 1)),
+            }
+        }
+        let read = |buffer: &mut Vec<u8>, (bytes, places): &(Range<usize>, Range<usize>)| {
+            let start = offset + bytes.start as u64;
+            // SAFETY: picks have separate places.
+            let place = |x: &Pick| unsafe { out.part(x.to..x.to + x.rows.len() * row_bytes) };
+            if let [pick] = &picks[places.clone()] {
+                return file.read_into(start, place(pick));
+            }
+            file.read(start, bytes.len(), buffer)?;
+            for x in &picks[places.clone()] {
+                let start = x.rows.start * row_bytes - bytes.start;
+                copy(&buffer[start..][..x.rows.len() * row_bytes], place(x));
+            }
+            Some(())
+        };
+        if out.len <= SERIAL_BYTES {
+            let mut buffer = Vec::new();
+            return parts.iter().try_for_each(|x| read(&mut buffer, x));
+        }
+        run_isolated(|| parts.par_iter().try_for_each_init(Vec::new, read))
+    }
+}
+
+/// Picked rows next to each other.
+struct Pick {
+    rows: Range<usize>,
+    /// First byte in the output.
+    to: usize,
+}
+
+/// Cut `rows` at multiples of `size`, in the order of the file.
+fn to_picks(rows: &[Range<usize>], size: usize, row_bytes: usize) -> Vec<Pick> {
+    let mut picks = Vec::with_capacity(rows.len());
+    let mut to = 0;
+    for rows in rows {
+        let mut start = rows.start;
+        while start < rows.end {
+            let end = rows.end.min((start / size + 1) * size);
+            let rows = start..end;
+            picks.push(Pick { rows, to });
+            to += (end - start) * row_bytes;
+            start = end;
+        }
+    }
+    picks.sort_by_key(|x| x.rows.start);
+    picks
 }
 
 impl Chunks {
@@ -715,6 +817,67 @@ impl Chunks {
         Some(())
     }
 
+    /// Read many ranges of rows: each chunk once.
+    fn pick_rows(
+        &self,
+        file: &OpenFile,
+        rows: &[Range<usize>],
+        row_bytes: usize,
+        out: &Output,
+    ) -> Option<()> {
+        let size = self.grid.chunk[0];
+        let picks = to_picks(rows, size, row_bytes);
+        let bands: Vec<&[Pick]> = picks
+            .chunk_by(|a, b| a.rows.start / size == b.rows.start / size)
+            .collect();
+        let read = |scratch: &mut Scratch, i: usize| {
+            let (picks, i) = (bands[i / self.per_band], i % self.per_band);
+            let band = picks[0].rows.start / size;
+            let first = picks[0].rows.start;
+            let end = picks.iter().map(|x| x.rows.end).max()?;
+            let rows = first - band * size..end - band * size;
+            let start = self.load_rows(
+                file,
+                self.locations[band * self.per_band + i],
+                &rows,
+                scratch,
+            )?;
+            let chunk_row = self.chunk_bytes / size;
+            for x in picks {
+                let n = x.rows.len();
+                let from = &scratch.chunk[start + (x.rows.start - first) * chunk_row..];
+                let to = x.to..x.to + n * row_bytes;
+                if self.is_one_wide() {
+                    // SAFETY: picks have separate places, the band has no other chunk.
+                    copy(&from[..to.len()], unsafe { out.part(to) });
+                } else {
+                    self.grid.scatter(i, from, n, &out.sub(to));
+                }
+            }
+            Some(())
+        };
+        let n_chunks = bands.len() * self.per_band;
+        let (n_bytes, max_serial) = if self.filters.is_empty() {
+            (out.len, SERIAL_BYTES)
+        } else {
+            (n_chunks * self.chunk_bytes, SERIAL_BYTES_FILTERED)
+        };
+        if n_chunks < 2 || n_bytes <= max_serial {
+            let mut scratch = Scratch::default();
+            return (0..n_chunks).try_for_each(|i| read(&mut scratch, i));
+        }
+        run_isolated(|| {
+            (0..n_chunks)
+                .into_par_iter()
+                .try_for_each_init(Scratch::default, read)
+        })
+    }
+
+    /// Whether chunks have the same layout as the output.
+    fn is_one_wide(&self) -> bool {
+        self.grid.shape[1..] == self.grid.chunk[1..]
+    }
+
     /// Read all pieces, in parallel above `max_serial` bytes.
     fn read_pieces(&self, file: &OpenFile, pieces: &[Piece], max_serial: usize) -> Option<()> {
         let n_chunks = pieces.len() * self.per_band;
@@ -751,7 +914,7 @@ impl Chunks {
         }
 
         // Same layout as the output: no copy needed.
-        if self.grid.shape[1..] == self.grid.chunk[1..] {
+        if self.is_one_wide() {
             // SAFETY: the band has no other chunk.
             let out = unsafe { out.part(0..out.len) };
             if is_plain {
@@ -762,6 +925,26 @@ impl Chunks {
             }
         }
 
+        let start = self.load_rows(file, location, rows, scratch)?;
+        self.grid
+            .scatter(i, &scratch.chunk[start..], rows.len(), out);
+        Some(())
+    }
+
+    /// Read rows of a chunk into `scratch.chunk`. Returns where they start.
+    fn load_rows(
+        &self,
+        file: &OpenFile,
+        location: Location,
+        rows: &Range<usize>,
+        scratch: &mut Scratch,
+    ) -> Option<usize> {
+        let is_plain = self.codecs(location).0.is_none();
+        let row_bytes = self.chunk_bytes / self.grid.chunk[0];
+        let needed = rows.start * row_bytes..rows.end * row_bytes;
+        if is_plain && needed.end > location.size {
+            return None;
+        }
         let mut chunk = std::mem::take(&mut scratch.chunk);
         chunk.clear();
         chunk.reserve(self.chunk_bytes);
@@ -778,9 +961,8 @@ impl Chunks {
         }
         // SAFETY: fully written on success.
         unsafe { chunk.set_len(n) };
-        self.grid.scatter(i, &chunk[start..], rows.len(), out);
         scratch.chunk = chunk;
-        Some(())
+        Some(start)
     }
 
     fn decode(
@@ -1115,7 +1297,7 @@ mod tests {
         let state = state(&dataset);
         let n = shape[0];
         let check = |rows: Range<usize>| {
-            let direct = read_rows::<f32, IxDyn>(&dataset, &state, rows.clone());
+            let direct = read_rows::<f32, IxDyn>(&dataset, &state, std::slice::from_ref(&rows));
             let case = format!("{rows:?} of {shape:?} {chunk:?} {filter}");
             assert_eq!(direct.is_some(), filter != "fletcher32", "{case}");
             let expected = data.slice_axis(ndarray::Axis(0), rows.into());
@@ -1143,6 +1325,60 @@ mod tests {
 
         check(0..n);
         assert_eq!(kept_sizes(&state), [0; 0]);
+    }
+
+    /// Many ranges: unsorted, empty, repeated, overlapping, close and far apart.
+    fn check_picks(shape: &[usize], chunk: Option<&[usize]>, filter: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.h5");
+        let data = random(shape, |x| x as f32);
+        let file = hdf5::File::create(&path).unwrap();
+        write(&file, "x", &data, chunk, filter);
+        file.close().unwrap();
+
+        let file = hdf5::File::open(&path).unwrap();
+        let dataset = file.dataset("x").unwrap();
+        let state = state(&dataset);
+        let n = shape[0];
+        let mut rng = StdRng::seed_from_u64(3);
+        for i in 0..40 {
+            let longest = [1, 3, n.div_ceil(9), n][i % 4];
+            let mut ranges: Vec<Range<usize>> = (0..rng.gen_range(2..60))
+                .map(|_| {
+                    let start = rng.gen_range(0..=n);
+                    start..rng.gen_range(start..=n.min(start + longest))
+                })
+                .collect();
+            ranges.push(0..n.min(20_000));
+            if i % 3 == 0 {
+                ranges.sort_by_key(|x| x.start);
+            }
+            let direct = read_rows::<f32, IxDyn>(&dataset, &state, &ranges);
+            let case = format!("{ranges:?} of {shape:?} {chunk:?} {filter}");
+            assert_eq!(direct.is_some(), filter != "fletcher32", "{case}");
+            let rows: Vec<usize> = ranges.into_iter().flatten().collect();
+            let expected = data.select(ndarray::Axis(0), &rows);
+            assert!(direct.is_none_or(|x| x == expected), "{case}");
+        }
+        for ranges in [vec![], vec![3..3, 5..5], vec![0..2, n..n + 1]] {
+            assert!(read_rows::<f32, IxDyn>(&dataset, &state, &ranges).is_none());
+        }
+    }
+
+    #[test]
+    fn picked_rows_match() {
+        FILTERS.par_iter().for_each(|filter| {
+            check_picks(&[60_000], Some(&[1_709]), filter);
+            check_picks(&[60_000], Some(&[65_536]), filter);
+            check_picks(&[700, 60], Some(&[31, 60]), filter);
+            check_picks(&[700, 60], Some(&[31, 17]), filter);
+            check_picks(&[700, 60], Some(&[31, 64]), filter);
+            check_picks(&[90, 30, 20], Some(&[13, 30, 7]), filter);
+        });
+        check_picks(&[600_000], None, "none");
+        check_picks(&[700, 60], None, "none");
+        // Rows larger than a task
+        check_picks(&[7, 300_000], None, "none");
     }
 
     #[test]
@@ -1176,17 +1412,17 @@ mod tests {
         let dataset = file.dataset("x").unwrap();
         let known = state(&dataset);
         // The wrong type must not block the right one.
-        assert!(read_rows::<f64, IxDyn>(&dataset, &known, 0..10).is_none());
-        assert!(read_rows::<f32, IxDyn>(&dataset, &known, 0..10).is_some());
-        assert!(read_rows::<i32, IxDyn>(&dataset, &known, 0..10).is_none());
-        assert!(read_rows::<f32, IxDyn>(&dataset, &known, 7..7).is_none());
-        assert!(read_rows::<f32, IxDyn>(&dataset, &known, 49_999..50_001).is_none());
+        assert!(read_rows::<f64, IxDyn>(&dataset, &known, &[0..10]).is_none());
+        assert!(read_rows::<f32, IxDyn>(&dataset, &known, &[0..10]).is_some());
+        assert!(read_rows::<i32, IxDyn>(&dataset, &known, &[0..10]).is_none());
+        assert!(read_rows::<f32, IxDyn>(&dataset, &known, &[7..7]).is_none());
+        assert!(read_rows::<f32, IxDyn>(&dataset, &known, &[49_999..50_001]).is_none());
 
         let dataset = file.dataset("empty").unwrap();
         let known = state(&dataset);
         for i in 0..50 {
             let rows = i * 7..(i + 1) * 7;
-            assert!(read_rows::<f32, IxDyn>(&dataset, &known, rows).is_none());
+            assert!(read_rows::<f32, IxDyn>(&dataset, &known, &[rows]).is_none());
         }
     }
 
@@ -1207,7 +1443,7 @@ mod tests {
             let other_known = state(&other);
             assert!(Arc::ptr_eq(&known, &other_known));
 
-            let rows = |rows| read_rows::<f32, IxDyn>(&dataset, &known, rows);
+            let rows = |rows| read_rows::<f32, IxDyn>(&dataset, &known, &[rows]);
             let mut rng = StdRng::seed_from_u64(3);
             for round in 0..20 {
                 let expected = data.slice(s![20..40]).into_dyn();
@@ -1257,14 +1493,14 @@ mod tests {
 
             let snapshot = known.snapshot().unwrap();
             let source = locate(snapshot);
-            assert!(source.read::<u32, IxDyn>(snapshot, 0..9_000).is_some());
+            assert!(source.read::<u32, IxDyn>(snapshot, &[0..9_000]).is_some());
             drop(known.change());
-            assert!(source.read::<u32, IxDyn>(snapshot, 0..9_000).is_none());
+            assert!(source.read::<u32, IxDyn>(snapshot, &[0..9_000]).is_none());
 
             let snapshot = known.snapshot().unwrap();
             let source = locate(snapshot);
             FileState::of(&dataset).expose();
-            assert!(source.read::<u32, IxDyn>(snapshot, 0..9_000).is_none());
+            assert!(source.read::<u32, IxDyn>(snapshot, &[0..9_000]).is_none());
         }
     }
 
@@ -1316,7 +1552,7 @@ mod tests {
         let state = state(&dataset);
         let mut most = 0;
         for i in 0..96 {
-            let row = read_rows::<f32, IxDyn>(&dataset, &state, i..i + 1).unwrap();
+            let row = read_rows::<f32, IxDyn>(&dataset, &state, &[i..i + 1]).unwrap();
             assert_eq!(row, data.slice_axis(ndarray::Axis(0), (i..i + 1).into()));
             most = most.max(kept_sizes(&state).iter().sum());
         }
@@ -1381,6 +1617,7 @@ mod tests {
             let mut chunk = vec![0; info.size as usize];
             let raw = File::open(&path).unwrap();
             raw.read_exact_at(&mut chunk, info.addr).unwrap();
+            let _guard = hdf5_sys::LOCK.lock();
             // SAFETY: open dataset, live pointers.
             let status = unsafe {
                 hdf5_sys::h5d::H5Dwrite_chunk(

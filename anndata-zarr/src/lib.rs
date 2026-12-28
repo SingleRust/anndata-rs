@@ -1,3 +1,5 @@
+mod local;
+mod pick;
 mod remote;
 
 use anndata::{
@@ -5,7 +7,7 @@ use anndata::{
     data::{DynArray, DynCowArray, SelectInfoBounds, SelectInfoElem, SelectInfoElemBounds, Shape},
 };
 
-use crate::remote::RemoteStore;
+use crate::{local::LocalStore, remote::RemoteStore};
 use anndata::data::utils::to_usize;
 use anyhow::{Context, Result, bail};
 use ndarray::{Array, ArrayView, Axis, CowArray, Dimension, IxDyn};
@@ -13,7 +15,7 @@ use object_store::ObjectStore;
 use std::{
     borrow::Cow,
     num::NonZeroU64,
-    ops::Deref,
+    ops::{Deref, Range},
     path::{Path, PathBuf},
 };
 use std::{
@@ -30,7 +32,6 @@ use zarrs::array::{
         UInt64DataType,
     },
 };
-use zarrs::filesystem::FilesystemStore;
 use zarrs::group::Group;
 use zarrs::{array::ElementOwned, storage::ReadableWritableListableStorageTraits};
 use zarrs::{
@@ -189,7 +190,7 @@ impl ZarrStore {
             remote = Some(store.clone());
             store
         } else {
-            Arc::new(FilesystemStore::new(path)?)
+            Arc::new(LocalStore::new(path)?)
         };
         Ok(Self {
             changes: Arc::default(),
@@ -506,7 +507,6 @@ impl DatasetOp<Zarr> for ZarrDataset {
         Ok(())
     }
 
-    /// TODO: current implementation reads the entire array and then selects the slice.
     fn read_array_slice<T: BackendData, S, D>(&self, selection: &[S]) -> Result<Array<T, D>>
     where
         S: AsRef<SelectInfoElem>,
@@ -514,7 +514,7 @@ impl DatasetOp<Zarr> for ZarrDataset {
     {
         fn read_arr<T, S, D>(dataset: &ZarrDataset, selection: &[S]) -> Result<Array<T, D>>
         where
-            T: ElementOwned + BackendData,
+            T: ElementOwned + BackendData + Default,
             S: AsRef<SelectInfoElem>,
             D: Dimension,
         {
@@ -532,7 +532,15 @@ impl DatasetOp<Zarr> for ZarrDataset {
                 })
             };
             if let Some(subset) = to_array_subset(&sel) {
+                // `zarrs` copies the parts of shards more often
+                if zarrs::array::ArrayShardedExt::is_sharded(&dataset.dataset)
+                    && let Some(array) = dataset.read_picked(&sel)?
+                {
+                    return Ok(array.into_dimensionality::<D>()?);
+                }
                 Ok(retrieve(&subset)?.into_dimensionality::<D>()?)
+            } else if let Some(array) = dataset.read_picked(&sel)? {
+                Ok(array.into_dimensionality::<D>()?)
             } else {
                 // Read the entire array and then select the slice.
                 let arr = retrieve(&dataset.dataset.subset_all())?.into_dimensionality::<D>()?;
@@ -561,6 +569,18 @@ impl DatasetOp<Zarr> for ZarrDataset {
             ScalarType::String => read_arr::<String, _, D>(self, selection)?.into(),
         };
         Ok(T::from_dyn_arr(array)?.into_dimensionality::<D>()?)
+    }
+
+    fn read_ranges_cast<T: BackendData>(&self, ranges: &[Range<usize>]) -> Result<Vec<T>> {
+        if let Some(remote) = &self.store.remote {
+            remote.check_process()?;
+        }
+        if ranges.len() > 1
+            && let Some(items) = self.read_picked_ranges(ranges)?
+        {
+            return Ok(items);
+        }
+        read_each_range(self, ranges)
     }
 
     fn write_array_slice<S, T, D>(&self, arr: CowArray<'_, T, D>, selection: &[S]) -> Result<()>
@@ -595,12 +615,13 @@ impl DatasetOp<Zarr> for ZarrDataset {
                 .collect();
             if starts.len() == selection.ndim() {
                 container.cache.clear();
+                let arr = arr.as_standard_layout();
                 container.dataset.store_array_subset(
                     &ArraySubset::new_with_start_shape(
                         starts,
                         arr.shape().iter().map(|x| *x as u64).collect(),
                     )?,
-                    arr.as_standard_layout().into_owned(),
+                    arr.as_slice().context("array is not contiguous")?,
                 )?;
             } else {
                 bail!("writing to a non-contiguous selection is not supported yet");
@@ -727,6 +748,17 @@ fn compute_shard_shape(chunk_size: &[u64], element_size: u64, shape: &[u64]) -> 
             .all(|(c, s)| (c * (chunks_per_shard + 1)) <= *s)
     {
         chunks_per_shard += 1;
+    }
+    // Unlike Python: no second shard that is mostly padding, if one more chunk covers the array
+    let next = chunks_per_shard + 1;
+    if chunk_size.iter().zip(shape).all(|(c, s)| c * next >= *s)
+        && bytes_per_chunk * next.pow(num_axes) <= TARGET_SHARD_SIZE
+        && chunk_size
+            .iter()
+            .zip(shape)
+            .any(|(c, s)| c * chunks_per_shard < *s)
+    {
+        chunks_per_shard = next;
     }
     chunk_size.iter().map(|c| c * chunks_per_shard).collect()
 }
@@ -1073,6 +1105,20 @@ mod tests {
     }
 
     #[test]
+    fn test_sharding_covers_array() {
+        let shape = |chunk: &[u64], shape: &[u64]| compute_shard_shape(chunk, 4, shape);
+        assert_eq!(shape(&[2, 2], &[55, 55]), [56, 56]);
+        assert_eq!(shape(&[2, 2], &[55, 110]), [54, 54]);
+        assert_eq!(shape(&[16384], &[24_665_818]), [16384 * 1506]);
+        assert_eq!(shape(&[16384], &[16384 * 3]), [16384 * 3]);
+        assert_eq!(shape(&[16384], &[16384]), [16384]);
+        assert_eq!(shape(&[3], &[2]), [3]);
+        // At most 1 GB
+        assert_eq!(shape(&[100_000_000], &[250_000_000]), [200_000_000]);
+        assert_eq!(shape(&[1 << 30], &[1 << 31]), [1 << 30]);
+    }
+
+    #[test]
     fn test_sharding_uneven() -> Result<()> {
         with_tmp_path(|path| {
             let store = Zarr::new(path)?;
@@ -1083,18 +1129,18 @@ mod tests {
 
             let group = store.new_group("group")?;
             let dataset =
-                group.new_empty_dataset::<i32>("test", &[55, 55].as_slice().into(), config)?;
+                group.new_empty_dataset::<i32>("test", &[55, 110].as_slice().into(), config)?;
             assert!(dataset.dataset.is_sharded());
-            // At (55, 55) shape with (2, 2) chunks, the the shard shape is (54, 54).
+            // At (55, 110) shape with (2, 2) chunks, the shard shape is (54, 54).
             // And each shard at (54, 54) will not match the array shape because it does not divide evenly i.e., there is a remainder on the edge.
-            // Thus we have on extra shard along each axis and the chunk grid shape is thus (2, 2) i.e., the ceiling of the array shape divided by shard shape.
+            // Thus we have on extra shard along each axis and the chunk grid shape is thus (2, 3) i.e., the ceiling of the array shape divided by shard shape.
             // zarrs considers the chunk grid to be the grid of outer chunks i.e., shards.
-            let arr = Array::from_shape_vec(vec![55, 55], vec![0; 55 * 55])
+            let arr = Array::from_shape_vec(vec![55, 110], vec![0; 55 * 110])
                 .unwrap()
                 .into_dimensionality::<ndarray::Ix2>()
                 .unwrap();
             dataset.write_array_slice(arr.view().into(), s![.., ..].as_ref())?;
-            assert_eq!(dataset.dataset.chunk_grid_shape().to_vec(), vec![2, 2]);
+            assert_eq!(dataset.dataset.chunk_grid_shape().to_vec(), vec![2, 3]);
             // writes go a shard at a time, not an inner chunk at a time
             assert_eq!(dataset.write_block_shape(), Some(vec![54, 54].into()));
             Ok(())

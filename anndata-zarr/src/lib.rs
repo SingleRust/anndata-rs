@@ -920,6 +920,32 @@ mod tests {
         })
     }
 
+    /// Python: `zlib.compress(np.array([1, 2], "<i4").tobytes(), 5)`
+    #[test]
+    fn test_zlib() -> Result<()> {
+        let data = [120, 94, 99, 100, 96, 96, 96, 2, 98, 0, 0, 24, 0, 4];
+        let v2 = r#"{"zarr_format": 2, "shape": [2], "chunks": [2], "dtype": "<i4",
+            "compressor": {"id": "zlib", "level": 5}, "fill_value": 0, "order": "C",
+            "filters": null}"#;
+        let v3 = r#"{"zarr_format": 3, "node_type": "array", "shape": [2], "data_type": "int32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}},
+                {"name": "numcodecs.zlib", "configuration": {"level": 5}}],
+            "fill_value": 0, "attributes": {}, "storage_transformers": []}"#;
+        for (metadata, content, chunk) in [(".zarray", v2, "0"), ("zarr.json", v3, "c/0")] {
+            with_tmp_path(|path| {
+                std::fs::create_dir_all(path.join("x/c"))?;
+                std::fs::write(path.join("x").join(metadata), content)?;
+                std::fs::write(path.join("x").join(chunk), data)?;
+                let data = Zarr::open(&path)?.open_dataset("x")?;
+                assert_eq!(data.read_array::<i32, _>()?, array![1, 2]);
+                anyhow::Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_write_empty() -> Result<()> {
         with_tmp_path(|path| {

@@ -63,6 +63,12 @@ impl<T> Slot<T> {
         self.0.lock().is_none()
     }
 
+    /// Whether both are the same object: locking one also locks the other.
+    #[must_use]
+    pub fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Get a locked reference to the inner Option data.
     pub fn lock(&self) -> MutexGuard<'_, Option<T>> {
         self.0.lock()

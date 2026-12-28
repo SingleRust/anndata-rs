@@ -173,7 +173,7 @@ def test_other_formats(tmp_path, source, target):
     part = adata.subset(ROWS, out=tmp_path / f"d.{target}", inplace=False)
     np.testing.assert_array_equal(part.X[:].toarray(), expected.X[ROWS].toarray())
 
-    joined = concat([adata, copy], file=tmp_path / f"e.{target}")
+    joined = concat([adata, adata], file=tmp_path / f"e.{target}")
     np.testing.assert_array_equal(joined.X[N_OBS:, :].toarray(), expected.X.toarray())
 
     data = AnnDataSet([("a", copy), ("b", part)], filename=tmp_path / f"f.{target}s")

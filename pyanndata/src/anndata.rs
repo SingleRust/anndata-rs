@@ -291,11 +291,17 @@ fn concat_into(
         .map(|x| x.extract::<AnnData>(py).map_err(PyErr::from))
         .collect::<PyResult<Vec<_>>>()?;
     with_backend!(first.backend().as_str(), B => {
-        let adatas = adatas
-            .iter()
-            .map(backed::AnnData::inner_ref::<B>)
-            .collect::<Result<Vec<_>>>()?;
-        let adatas: Vec<_> = adatas.iter().map(|x| &**x).collect();
+        // The same object can be there twice, but is locked while borrowed
+        let mut borrowed = Vec::new();
+        let mut places = Vec::new();
+        for (i, adata) in adatas.iter().enumerate() {
+            let place = (0..i).find(|x| adatas[*x].is_same::<B>(adata));
+            places.push(place.map_or(borrowed.len(), |x| places[x]));
+            if place.is_none() {
+                borrowed.push(adata.inner_ref::<B>()?);
+            }
+        }
+        let adatas: Vec<_> = places.iter().map(|x| &*borrowed[*x]).collect();
         anndata::concat::concat(&adatas, join, label, keys, out)
     })
 }

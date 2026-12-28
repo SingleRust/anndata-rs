@@ -105,6 +105,17 @@ impl AnnData {
             .inner()
     }
 
+    /// Whether both are the same object, so only one can be borrowed at a time.
+    pub(crate) fn is_same<B: Backend>(&self, other: &Self) -> bool {
+        let inner = |x: &Self| {
+            let x = x.0.downcast_ref::<InnerAnnData<B>>();
+            x.map(|x| x.adata.clone())
+        };
+        inner(self)
+            .zip(inner(other))
+            .is_some_and(|(a, b)| a.is_same(&b))
+    }
+
     /// Open an existing file as an `AnnData` object.
     ///
     /// # Errors

@@ -23,6 +23,17 @@ def h5ad(dir=Path("./")):
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
+def test_concat_same_object(tmp_path, backend):
+    x = np.arange(6).reshape(3, 2)
+    names = dict(obs=dict(name=["x", "y", "z"]), var=dict(name=["a", "b"]))
+    first = AnnData(X=x, **names, filename=h5ad(tmp_path), backend=backend)
+    second = AnnData(X=x + 10, **names, filename=h5ad(tmp_path), backend=backend)
+    out = concat([first, second, first, first], file=h5ad(tmp_path), backend=backend)
+    np.testing.assert_array_equal(out.X[:], np.concatenate([x, x + 10, x, x]))
+    np.testing.assert_array_equal(first.X[:], x)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
 def test_concat(tmp_path, backend):
     adata1 = AnnData(filename=h5ad(tmp_path), backend=backend)
     adata2 = AnnData(filename=h5ad(tmp_path), backend=backend)

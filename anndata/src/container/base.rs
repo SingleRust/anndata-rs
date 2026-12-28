@@ -128,6 +128,10 @@ impl<B: Backend> InnerDataFrameElem<B> {
             df.height() == 0 || index.len() == df.height(),
             "cannot create dataframe element as lengths of index and dataframe differ"
         );
+        if location.exists(name)? {
+            // A placeholder
+            location.delete(name)?;
+        }
         let mut container = df.write(location, name)?;
         index.overwrite(&mut container)?;
 

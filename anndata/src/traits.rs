@@ -4,7 +4,7 @@ use crate::{
     AnnData, AnnDataSet, ArrayElem, AxisArrays, Backend, Elem, ElemCollection, StackedArrayElem,
     StackedAxisArrays,
     backend::DataType,
-    container::{ChunkedArrayElem, InnerDataFrameElem, StackedChunkedArrayElem},
+    container::{ChunkedArrayElem, InnerDataFrameElem, StackedChunkedArrayElem, write_placeholder},
     data::*,
 };
 
@@ -397,12 +397,12 @@ pub trait AnnDataOp {
                 let idx = SelectInfoElem::from(idx);
                 if !obs_names.is_empty() {
                     adata.set_obs_names(obs_names.select(&idx)?)?;
+                    adata.set_obs(Selectable::select_axis(&obs, 0, idx)?)?;
                 }
                 if !var_names.is_empty() {
                     adata.set_var_names(var_names.clone())?;
                 }
                 adata.set_var(var.clone())?;
-                adata.set_obs(Selectable::select_axis(&obs, 0, idx)?)?;
             }
         }
 
@@ -442,10 +442,13 @@ pub trait AnnDataOp {
             }
         }
 
-        Ok(adatas
+        adatas
             .into_iter()
-            .map(|(key, adata, _)| (key.clone(), adata))
-            .collect())
+            .map(|(key, adata, idx)| {
+                adata.write_placeholders(idx.len(), n_vars)?;
+                Ok((key.clone(), adata))
+            })
+            .collect()
     }
 }
 
@@ -660,7 +663,7 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
         match obs_lock.try_set(shape[0]).and(vars_lock.try_set(shape[1])) {
             Ok(()) => {
                 self.x.swap(&new_elem);
-                Ok(())
+                self.write_placeholders(shape[0], shape[1])
             }
             Err(e) => {
                 new_elem.clear()?;
@@ -685,7 +688,7 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
         } else {
             self.x.inner()?.save(data)?;
         }
-        Ok(())
+        self.write_placeholders(shape[0], shape[1])
     }
 
     fn del_x(&self) -> Result<()> {
@@ -756,13 +759,7 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
         } else {
             self.obs.inner()?.set_index(index)?;
         }
-        // Dataframes in obsm are indexed by the obs names.
-        self.obsm
-            .lock()
-            .as_mut()
-            .map(super::container::collection::InnerAxisArrays::update_index)
-            .transpose()?;
-        Ok(())
+        self.update_obsm_index()
     }
 
     fn set_var_names(&self, index: DataFrameIndex) -> Result<()> {
@@ -773,12 +770,7 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
         } else {
             self.var.inner()?.set_index(index)?;
         }
-        self.varm
-            .lock()
-            .as_mut()
-            .map(super::container::collection::InnerAxisArrays::update_index)
-            .transpose()?;
-        Ok(())
+        self.update_varm_index()
     }
 
     fn obs_ix<'a, I: IntoIterator<Item = &'a str>>(&self, names: I) -> Result<Vec<usize>> {
@@ -827,6 +819,7 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
             if self.obs.is_none() {
                 self.obs
                     .insert(InnerDataFrameElem::new(&self.file, "obs", None, &obs)?);
+                self.update_obsm_index()?;
             } else {
                 self.obs.inner()?.save(obs)?;
             }
@@ -841,6 +834,7 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
             if self.var.is_none() {
                 self.var
                     .insert(InnerDataFrameElem::new(&self.file, "var", None, &var)?);
+                self.update_varm_index()?;
             } else {
                 self.var.inner()?.save(var)?;
             }
@@ -849,11 +843,15 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
     }
 
     fn del_obs(&self) -> Result<()> {
-        self.get_obs().clear()
+        self.get_obs().clear()?;
+        write_placeholder::<B>(&self.file, "obs", self.n_obs.get())?;
+        self.update_obsm_index()
     }
 
     fn del_var(&self) -> Result<()> {
-        self.get_var().clear()
+        self.get_var().clear()?;
+        write_placeholder::<B>(&self.file, "var", self.n_vars.get())?;
+        self.update_varm_index()
     }
 
     fn uns(&self) -> Result<Self::ElemCollectionRef<'_>> {

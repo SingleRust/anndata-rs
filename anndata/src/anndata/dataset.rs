@@ -148,8 +148,9 @@ impl<B: Backend> AnnDataSet<B> {
         let mut annotation = AnnData::new(filename)?;
 
         // Set VAR.
-        let var_names = adatas.peek().context("no AnnData objects")?.1.var_names()?;
-        let n_vars = var_names.len();
+        let first = &adatas.peek().context("no AnnData objects")?.1;
+        let var_names = first.var_names()?;
+        let n_vars = first.n_vars()?;
         annotation.n_vars = Dim::new(n_vars);
         if !var_names.is_empty() {
             annotation.set_var_names(var_names.clone())?;
@@ -192,6 +193,7 @@ impl<B: Backend> AnnDataSet<B> {
             annotation.set_obs_names(obs_names.into())?;
         }
         annotation.set_obs(df!(add_key => add_keys)?)?;
+        annotation.write_placeholders(n_obs, n_vars)?;
 
         // Set UNS. UNS includes children anndata locations and shared elements.
         let filenames: Vec<_> = files
@@ -277,9 +279,16 @@ impl<B: Backend> AnnDataSet<B> {
 
         let n_obs = annotation.n_obs()?;
         let n_vars = annotation.n_vars()?;
+        let mut anndatas = StackedAnnData::new(files, n_obs, n_vars)?;
+        if annotation.var.is_none()
+            && let Some(x) = &anndatas.x
+        {
+            anndatas.n_vars = x.shape()[1];
+            annotation.set_n_vars(anndatas.n_vars)?;
+        }
         Ok(Self {
             annotation,
-            anndatas: Slot::new(StackedAnnData::new(files, n_obs, n_vars)?),
+            anndatas: Slot::new(anndatas),
         })
     }
 

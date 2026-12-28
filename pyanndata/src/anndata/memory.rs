@@ -85,12 +85,12 @@ impl<'py> PyAnnData<'py> {
             adata.set_x(x)?;
         }
 
-        if partial.is_empty() || partial.contains("obs") {
+        if (partial.is_empty() || partial.contains("obs")) && !inner.get_obs().is_none() {
             adata.set_obs_names(inner.obs_names()?)?;
             adata.set_obs(inner.read_obs()?)?;
         }
 
-        if partial.is_empty() || partial.contains("var") {
+        if (partial.is_empty() || partial.contains("var")) && !inner.get_var().is_none() {
             adata.set_var_names(inner.var_names()?)?;
             adata.set_var(inner.read_var()?)?;
         }
@@ -556,7 +556,15 @@ impl<'py> AxisArraysOp for AxisArrays<'py> {
         }
         let d = PyArrayData::from(data).into_pyobject(py)?.into_any();
         let new_d = if isinstance_of_polars(&d)? {
-            d.call_method0("to_pandas")?
+            let df = d.call_method0("to_pandas")?;
+            // Python requires matching row names
+            let names = if self.axis == 1 {
+                "var_names"
+            } else {
+                "obs_names"
+            };
+            df.setattr("index", self.adata.getattr(names)?)?;
+            df
         } else {
             d
         };

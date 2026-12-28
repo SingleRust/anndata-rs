@@ -3,6 +3,7 @@ use crate::{
     backend::{Backend, DataContainer, GroupOp, IoError},
     container::{
         Axis, AxisArrays, Collection, Dim, InnerCollection, Slot, collection::IndexedAxis,
+        is_placeholder,
     },
     data::MAPPING_ENCODING,
 };
@@ -12,6 +13,7 @@ use std::sync::Arc;
 
 pub(crate) fn open_df<B: Backend>(root: &B::Store, name: &str) -> Result<DataFrameElem<B>> {
     match DataContainer::open(root, name) {
+        Ok(container) if is_placeholder(&container) => Ok(Slot::none()),
         Ok(container) => DataFrameElem::try_from(container),
         Err(IoError::NotFound(_)) => Ok(Slot::none()),
         Err(e) => Err(e.into()),

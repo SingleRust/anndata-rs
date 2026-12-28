@@ -9,6 +9,7 @@ use crate::{
     backend::{Backend, DataContainer, IoError, StoreOp},
     container::{
         ArrayElem, AxisArrays, DataFrameElem, Dim, ElemCollection, InnerDataFrameElem, Slot,
+        collection::InnerAxisArrays, create_placeholder, write_placeholder,
     },
     data::*,
     traits::AnnDataOp,
@@ -195,6 +196,9 @@ impl<B: Backend> AnnData<B> {
         let n_obs = Dim::empty();
         let n_vars = Dim::empty();
         let (obsm, obsp, varm, varp, uns, layers) = open_mappings(&file, &n_obs, &n_vars)?;
+        for name in ["obs", "var"] {
+            create_placeholder::<B>(&file, name, 0)?;
+        }
         Ok(Self {
             x: Slot::none(),
             obs: Slot::none(),
@@ -209,6 +213,28 @@ impl<B: Backend> AnnData<B> {
             n_obs,
             n_vars,
         })
+    }
+
+    /// Dataframes in `obsm` are indexed by the obs names.
+    pub(crate) fn update_obsm_index(&self) -> Result<()> {
+        let mut obsm = self.obsm.lock();
+        obsm.as_mut().map_or(Ok(()), InnerAxisArrays::update_index)
+    }
+
+    pub(crate) fn update_varm_index(&self) -> Result<()> {
+        let mut varm = self.varm.lock();
+        varm.as_mut().map_or(Ok(()), InnerAxisArrays::update_index)
+    }
+
+    /// Python cannot open files without `obs` and `var`.
+    pub(crate) fn write_placeholders(&self, n_obs: usize, n_vars: usize) -> Result<()> {
+        if self.obs.is_none() {
+            write_placeholder::<B>(&self.file, "obs", n_obs)?;
+        }
+        if self.var.is_none() {
+            write_placeholder::<B>(&self.file, "var", n_vars)?;
+        }
+        Ok(())
     }
 
     /// Write the `AnnData` object to a new file.
@@ -299,6 +325,7 @@ impl<B: Backend> AnnData<B> {
                 .process_results(|it| adata.set_layers(it))??;
         }
 
+        adata.write_placeholders(self.n_obs()?, self.n_vars()?)?;
         adata.close()
     }
 
@@ -358,6 +385,7 @@ impl<B: Backend> AnnData<B> {
             .iter_item_slice::<ArrayData, _>(&selection)?
             .process_results(|it| adata.set_layers(it))??;
 
+        adata.write_placeholders(n_obs, n_vars)?;
         adata.close()
     }
 
@@ -418,11 +446,11 @@ impl<B: Backend> AnnData<B> {
             .map(|x| x.subset(slice))
             .transpose()?;
 
-        self.obs
-            .lock()
-            .as_mut()
-            .map(|x| x.subset_axis(0, obs_ix))
-            .transpose()?;
+        // Names first: dataframes in `obsm` get them
+        match self.obs.lock().as_mut() {
+            Some(x) => x.subset_axis(0, obs_ix)?,
+            None => write_placeholder::<B>(&self.file, "obs", new_n_obs.unwrap_or(0))?,
+        }
         self.obsm
             .lock()
             .as_mut()
@@ -434,11 +462,10 @@ impl<B: Backend> AnnData<B> {
             .map(|obsp| obsp.subset(&[obs_ix]))
             .transpose()?;
 
-        self.var
-            .lock()
-            .as_mut()
-            .map(|x| x.subset_axis(0, var_ix))
-            .transpose()?;
+        match self.var.lock().as_mut() {
+            Some(x) => x.subset_axis(0, var_ix)?,
+            None => write_placeholder::<B>(&self.file, "var", new_n_vars.unwrap_or(0))?,
+        }
         self.varm
             .lock()
             .as_mut()

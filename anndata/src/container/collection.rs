@@ -1,6 +1,9 @@
 use crate::{
-    backend::{AttributeOp, Backend, DataContainer, GroupOp, IoError, read_containers},
-    container::base::{ArrayElem, Elem, Inner, Slot, StackedArrayElem},
+    backend::{AttributeOp, Backend, DataContainer, DataType, GroupOp, IoError, read_containers},
+    container::{
+        base::{ArrayElem, Elem, Inner, Slot, StackedArrayElem},
+        write_placeholder,
+    },
     data::*,
 };
 
@@ -407,12 +410,35 @@ impl<B: Backend> InnerAxisArrays<B> {
 
     /// Re-index the dataframes stored here with the current axis names.
     pub(crate) fn update_index(&mut self) -> Result<()> {
-        if let Some(index) = self.axis_names()? {
+        let is_df = |x: &ArrayElem<B>| {
+            let x = x.lock();
+            x.as_ref().is_some_and(|x| x.dtype() == DataType::DataFrame)
+        };
+        if self.data.values().any(is_df)
+            && let Some(index) = self.axis_names()?
+        {
             self.data
                 .values()
                 .try_for_each(|x| x.inner()?.set_index(&index))?;
         }
         Ok(())
+    }
+
+    /// Write `obs` and `var` placeholders if they are missing. Call after adding an element,
+    /// which can be the first with a known size.
+    fn write_placeholders(&self, shape: &Shape) -> Result<()> {
+        let path = self.container.path();
+        let names: &[&str] = match path.file_name().and_then(|x| x.to_str()) {
+            Some("obsm" | "obsp") => &["obs"],
+            Some("varm" | "varp") => &["var"],
+            Some("layers") => &["obs", "var"],
+            _ => &[],
+        };
+        let store = self.container.store()?;
+        names
+            .iter()
+            .zip(shape.as_ref())
+            .try_for_each(|(name, n)| write_placeholder::<B>(&store, name, *n))
     }
 
     pub fn add_data<D: Into<ArrayData>>(&mut self, key: &str, data: D) -> Result<()> {
@@ -445,6 +471,7 @@ impl<B: Backend> InnerAxisArrays<B> {
             }
             Some(elem) => elem.inner()?.save(data)?,
         }
+        self.write_placeholders(&shape)?;
 
         // A polars dataframe carries no index, so stamp the axis names onto the
         // one that was just written.
@@ -467,39 +494,20 @@ impl<B: Backend> InnerAxisArrays<B> {
         let elem = ArrayElem::try_from(elem)?;
 
         let shape = { elem.inner()?.shape().clone() };
-        match self.axis {
-            Axis::Row => {
-                if let Err(e) = self.dim1().and_then(|d| d.try_set(shape[0])) {
-                    elem.clear()?;
-                    bail!(e)
-                }
-                self.insert(key.to_string(), elem);
-                Ok(())
-            }
-            Axis::RowColumn => {
-                if let Err(e) = self
-                    .dim1()
-                    .and_then(|d| d.try_set(shape[0]))
-                    .and(self.dim2().and_then(|d| d.try_set(shape[1])))
-                {
-                    elem.clear()?;
-                    bail!(e)
-                }
-                self.insert(key.to_string(), elem);
-                Ok(())
-            }
-            Axis::Pairwise => {
-                if shape[0] != shape[1] {
-                    elem.clear()?;
-                    bail!("expecting a square array, but receive a {shape:?} array")
-                } else if let Err(e) = self.dim1().and_then(|d| d.try_set(shape[0])) {
-                    elem.clear()?;
-                    bail!(e)
-                }
-                self.insert(key.to_string(), elem);
-                Ok(())
-            }
+        let set_dim1 = || self.dim1()?.try_set(shape[0]);
+        let is_accepted = match self.axis {
+            Axis::RowColumn => set_dim1().and(self.dim2().and_then(|d| d.try_set(shape[1]))),
+            Axis::Pairwise if shape[0] != shape[1] => Err(anyhow!(
+                "expecting a square array, but receive a {shape:?} array"
+            )),
+            Axis::Row | Axis::Pairwise => set_dim1(),
+        };
+        if let Err(e) = is_accepted {
+            elem.clear()?;
+            bail!(e)
         }
+        self.insert(key.to_string(), elem);
+        self.write_placeholders(&shape)
     }
 
     pub fn remove_data(&mut self, key: &str) -> Result<()> {

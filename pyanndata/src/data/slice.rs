@@ -48,12 +48,20 @@ pub fn to_select_info(ob: &Bound<'_, PyAny>, shape: &Shape) -> PyResult<SelectIn
 pub fn to_select_elem(ob: &Bound<'_, PyAny>, length: usize) -> PyResult<SelectInfoElem> {
     let select = if let Ok(slice) = ob.cast::<pyo3::types::PySlice>() {
         let s = slice.indices(length.try_into()?)?;
-        ndarray::Slice {
-            start: s.start,
-            end: Some(s.stop),
-            step: s.step,
+        if s.step > 0 {
+            ndarray::Slice {
+                start: s.start,
+                end: Some(s.stop),
+                step: s.step,
+            }
+            .into()
+        } else {
+            // `ndarray` defines backward slices differently.
+            (0..s.slicelength as isize)
+                .map(|i| (s.start + i * s.step) as usize)
+                .collect::<Vec<_>>()
+                .into()
         }
-        .into()
     } else if is_none_slice(ob)? {
         SelectInfoElem::full()
     } else if ob.is_instance_of::<pyo3::types::PyInt>() {

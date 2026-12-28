@@ -1,6 +1,12 @@
 mod datatype;
+mod memory;
+mod pool;
+use crate::data::array::utils::alloc_block_size_with_shape;
 use crate::data::{ArrayConvert, DynArray, SelectInfo, SelectInfoElem, Shape};
 pub use datatype::{BackendData, DataType, ScalarType};
+pub use memory::{MIN_HUGE_PAGES_BYTES, advise_huge_pages};
+pub(crate) use pool::run_on_elements;
+pub use pool::{PerProcess, run_isolated};
 
 use anyhow::{Result, bail};
 use core::fmt::{Debug, Formatter};
@@ -66,6 +72,17 @@ pub trait Backend: 'static {
 
     /// Opens a file as read/write, file must exist.
     fn open_rw<P: AsRef<Path>>(path: P) -> Result<Self::Store>;
+
+    /// Default chunk shape.
+    fn chunk_shape(shape: &Shape, _dtype: ScalarType) -> Shape {
+        let max = if shape.ndim() == 1 { 16384 } else { 128 };
+        shape.as_ref().iter().map(|&x| x.min(max)).collect()
+    }
+
+    /// Default chunk shape for writing in blocks, from the shape of a block.
+    fn chunk_shape_for_blocks(block: &Shape, _dtype: ScalarType) -> Shape {
+        alloc_block_size_with_shape(block, 16384)
+    }
 }
 
 pub trait StoreOp<B: Backend + ?Sized> {
@@ -112,13 +129,9 @@ pub trait GroupOp<B: Backend + ?Sized> {
         Dim: Dimension,
     {
         let shape = arr.shape();
-        let block_size = config.block_size.unwrap_or_else(|| {
-            if shape.len() == 1 {
-                shape[0].min(16384).into()
-            } else {
-                shape.iter().map(|&x| x.min(128)).collect()
-            }
-        });
+        let block_size = config
+            .block_size
+            .unwrap_or_else(|| B::chunk_shape(&shape.into(), D::DTYPE));
         let compression = if arr.len() > 128 {
             config.compression
         } else {

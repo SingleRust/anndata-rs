@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
-use crate::backend::{AttributeOp, Backend, DataContainer, DatasetOp, GroupOp, ScalarType};
+use crate::backend::{
+    AttributeOp, Backend, DataContainer, DatasetOp, GroupOp, ScalarType, run_isolated,
+};
 use crate::data::array::{
     CategoricalArray, DynArray,
     slice::{SelectInfoElem, Shape},
@@ -13,7 +15,7 @@ use log::warn;
 use ndarray::{Array1, Ix1};
 use polars::chunked_array::ChunkedArray;
 use polars::datatypes::DataType;
-use polars::prelude::{Column, DataFrame, Series};
+use polars::prelude::{Column, DataFrame, PolarsResult, Series};
 
 use super::{BackendData, SelectInfoBounds, SelectInfoElemBounds};
 
@@ -97,8 +99,7 @@ impl Readable for DataFrame {
         let shape = DataFrame::get_shape(container)?;
         let columns: Vec<String> = container.get_attr("column-order")?;
         let group = container.as_group()?;
-        Ok(DataFrame::new(
-            shape[0],
+        let columns = run_isolated(|| {
             columns
                 .into_par_iter()
                 .map(|name| {
@@ -109,8 +110,9 @@ impl Readable for DataFrame {
                     series.rename(name_str.into());
                     Ok(series.into())
                 })
-                .collect::<Result<Vec<_>>>()?,
-        )?)
+                .collect::<Result<Vec<_>>>()
+        })?;
+        Ok(DataFrame::new(shape[0], columns)?)
     }
 }
 
@@ -125,27 +127,41 @@ impl Selectable for DataFrame {
     where
         S: AsRef<SelectInfoElem>,
     {
+        use rayon::prelude::*;
         if info.as_ref().len() != 2 {
             panic!("DataFrame only support 2D selection");
         }
         let columns = self.get_column_names();
         let select = SelectInfoBounds::new(&info, &HasShape::shape(self));
-        let ridx = select.as_ref()[0].iter().map(|x| x as u32).collect();
-        self.select(
-            select.as_ref()[1]
-                .to_vec()
-                .into_iter()
-                .map(|i| columns[i].as_str()),
-        )
-        .unwrap_or_else(|_| panic!("Failed to select columns: {:?}", select.as_ref()[1]))
-        .take(&ChunkedArray::from_vec("idx".into(), ridx))
-        .unwrap_or_else(|_| {
-            panic!(
-                "Failed to select rows: {:?}, shape: {:?}",
-                select.as_ref()[0],
-                self.shape()
+        let df = self
+            .select(
+                select.as_ref()[1]
+                    .to_vec()
+                    .into_iter()
+                    .map(|i| columns[i].as_str()),
             )
-        })
+            .unwrap_or_else(|_| panic!("Failed to select columns: {:?}", select.as_ref()[1]));
+        let is_contiguous = df.columns().iter().all(|x| x.n_chunks() <= 1);
+        if select.as_ref()[0].is_full(self.height()) && is_contiguous {
+            return df;
+        }
+        let ridx = select.as_ref()[0].iter().map(|x| x as u32).collect();
+        let ridx = ChunkedArray::from_vec("idx".into(), ridx);
+        // `DataFrame::take` hangs in forked processes.
+        let rows = run_isolated(|| {
+            df.columns()
+                .par_iter()
+                .map(|x| x.take(&ridx))
+                .collect::<PolarsResult<Vec<_>>>()
+        });
+        rows.and_then(|x| DataFrame::new(ridx.len(), x))
+            .unwrap_or_else(|_| {
+                panic!(
+                    "Failed to select rows: {:?}, shape: {:?}",
+                    select.as_ref()[0],
+                    self.shape()
+                )
+            })
     }
 }
 

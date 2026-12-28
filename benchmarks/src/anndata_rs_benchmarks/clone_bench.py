@@ -1,6 +1,6 @@
-"""scipy reference for deep-clone cost, at both index dtypes.
+"""Deep clone with scipy, by index type.
 
-Mirrors ``anndata-test-utils/tests/clone_bench.rs``. Run via:
+Rust version: ``anndata-test-utils/tests/clone_bench.rs``.
 
     uv run bench-clone
 """

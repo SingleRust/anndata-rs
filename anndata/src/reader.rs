@@ -1,17 +1,20 @@
-use crate::data::utils::to_csr_data;
-use crate::data::{DynIndSparseMatrix, DynSparseMatrix};
 use crate::{AnnDataOp, ArrayData, data::array::DataFrameIndex};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use flate2::read::MultiGzDecoder;
-use itertools::Itertools;
-use sprs::CsMatI;
+use itertools::process_results;
+use sprs::{CsMatI, SpIndex};
+use std::marker::PhantomData;
+use std::ops::{Add, Neg};
 use std::path::Path;
+use std::str::FromStr;
 use std::{error::Error, fmt, io};
 use std::{
     fs::File,
     io::{BufRead, BufReader},
 };
+
+const ROWS_PER_BLOCK: usize = 2000;
 
 pub struct MMReader {
     reader: Box<dyn BufRead>,
@@ -56,25 +59,21 @@ impl MMReader {
     }
 
     pub fn finish<O: AnnDataOp>(mut self, output: &O) -> Result<()> {
-        if self.sorted {
-            let (_, cols, iter) = read_sorted_mm_body_from_bufread::<_, f64>(&mut self.reader);
-            output.set_x_from_iter(
-                iter.chunk_by(|x| x.0)
-                    .into_iter()
-                    .map(|x| x.1.map(|(_, j, v)| (j as u64, v)).collect::<Vec<_>>())
-                    .chunks(2000)
-                    .into_iter()
-                    .map(|x| {
-                        let (r, c, indptr, indices, data) =
-                            to_csr_data(x.into_iter().collect::<Vec<_>>(), cols);
-                        let cs = CsMatI::try_new((r, c), indptr, indices, data).unwrap();
-
-                        DynIndSparseMatrix::from(DynSparseMatrix::from(cs))
-                    }),
-            )?;
-        } else {
-            output.set_x(read_matrix_market_from_bufread(&mut self.reader)?)?;
+        let header = Header::read(&mut self.reader)?;
+        if header.symmetry == SymmetryMode::Hermitian {
+            // support for Hermitian requires complex support
+            return Err(UnsupportedMatrixMarketFormat.into());
         }
+        // Symmetric: row numbers are used as columns too.
+        let is_small = i32::try_from(header.rows.max(header.cols)).is_ok();
+        match (header.data_type, is_small) {
+            (DataType::Integer, true) => self.set_x::<i64, i32, _>(header, output),
+            (DataType::Integer, false) => self.set_x::<i64, i64, _>(header, output),
+            (DataType::Real, true) => self.set_x::<f64, i32, _>(header, output),
+            (DataType::Real, false) => self.set_x::<f64, i64, _>(header, output),
+            // we currently don't support complex
+            (DataType::Complex, _) => Err(UnsupportedMatrixMarketFormat.into()),
+        }?;
         if let Some(obs_names) = self.obs_names {
             output.set_obs_names(obs_names)?;
         }
@@ -83,6 +82,87 @@ impl MMReader {
         }
         Ok(())
     }
+
+    fn set_x<T, I, O>(&mut self, header: Header, output: &O) -> Result<()>
+    where
+        T: Copy + FromStr + Add<Output = T> + Neg<Output = T>,
+        I: SpIndex,
+        O: AnnDataOp,
+        CsMatI<T, I, u64>: Into<ArrayData>,
+    {
+        let (rows, cols) = (header.rows, header.cols);
+        let entries = Entries::<T> {
+            reader: &mut self.reader,
+            line: String::new(),
+            remaining: header.entries,
+            shape: (rows, cols),
+            value: PhantomData,
+        };
+        // Mirrored entries belong to other rows.
+        if self.sorted && header.symmetry == SymmetryMode::General {
+            let mut entries = entries.peekable();
+            let blocks = (0..rows.max(1)).step_by(ROWS_PER_BLOCK).map(|start| {
+                let end = rows.min(start + ROWS_PER_BLOCK);
+                let mut block = Vec::new();
+                while let Some(entry) =
+                    entries.next_if(|x| !x.as_ref().is_ok_and(|(row, _, _)| *row >= end))
+                {
+                    let (row, col, value) = entry?;
+                    let row = row
+                        .checked_sub(start)
+                        .context("the matrix market file is not sorted by row")?;
+                    block.push((I::from_usize(row), I::from_usize(col), value));
+                }
+                anyhow::Ok(to_csr((end - start, cols), block).into())
+            });
+            process_results(blocks, |blocks| {
+                output.set_x_from_iter::<_, ArrayData>(blocks)
+            })?
+        } else {
+            let mut matrix = Vec::with_capacity(header.entries);
+            for entry in entries {
+                let (row, col, value) = entry?;
+                let (row, col) = (I::from_usize(row), I::from_usize(col));
+                matrix.push((row, col, value));
+                if row != col {
+                    match header.symmetry {
+                        SymmetryMode::Symmetric => matrix.push((col, row, value)),
+                        SymmetryMode::SkewSymmetric => matrix.push((col, row, -value)),
+                        SymmetryMode::General | SymmetryMode::Hermitian => {}
+                    }
+                }
+            }
+            output.set_x(to_csr((rows, cols), matrix))
+        }
+    }
+}
+
+/// Entries in any order. Duplicates are summed.
+fn to_csr<T, I>(shape: (usize, usize), mut entries: Vec<(I, I, T)>) -> CsMatI<T, I, u64>
+where
+    T: Copy + Add<Output = T>,
+    I: SpIndex,
+{
+    entries.sort_unstable_by_key(|(row, col, _)| (*row, *col));
+    let mut indptr = vec![0; shape.0 + 1];
+    let mut indices = Vec::with_capacity(entries.len());
+    let mut data: Vec<T> = Vec::with_capacity(entries.len());
+    let mut previous = None;
+    for (row, col, value) in entries {
+        if previous == Some((row, col)) {
+            let sum = data.last_mut().unwrap();
+            *sum = *sum + value;
+        } else {
+            indptr[row.index() + 1] += 1;
+            indices.push(col);
+            data.push(value);
+            previous = Some((row, col));
+        }
+    }
+    for i in 0..shape.0 {
+        indptr[i + 1] += indptr[i];
+    }
+    CsMatI::new(shape, indptr, indices, data)
 }
 
 fn open_file<P: AsRef<Path>>(file: P) -> Result<Box<dyn BufRead>> {
@@ -159,7 +239,7 @@ impl From<io::Error> for IoError {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum DataType {
     Integer,
     Real,
@@ -174,232 +254,94 @@ pub(crate) enum SymmetryMode {
     SkewSymmetric,
 }
 
-fn read_sorted_mm_body_from_bufread<R, T>(
-    reader: &mut R,
-) -> (usize, usize, impl Iterator<Item = (usize, usize, T)> + '_)
-where
-    R: io::BufRead,
-    T: Copy + std::str::FromStr,
-{
-    // MatrixMarket format specifies lines of at most 1024 chars
-    let mut line = String::with_capacity(1024);
+struct Header {
+    data_type: DataType,
+    symmetry: SymmetryMode,
+    rows: usize,
+    cols: usize,
+    entries: usize,
+}
 
-    // The header is followed by any number of comment or empty lines, skip
-    'header: loop {
-        line.clear();
-        let len = reader.read_line(&mut line).unwrap();
-        if len == 0 || line.starts_with('%') {
-            continue 'header;
-        }
-        break;
-    }
-    // read shape and number of entries
-    // this is a line like:
-    // rows cols entries
-    // with arbitrary amounts of whitespace
-    let (rows, cols, entries) = {
-        let mut infos = line
-            .split_whitespace()
-            .filter_map(|s| s.parse::<usize>().ok());
-        let rows = infos.next().ok_or(BadMatrixMarketFile).unwrap();
-        let cols = infos.next().ok_or(BadMatrixMarketFile).unwrap();
-        let entries = infos.next().ok_or(BadMatrixMarketFile).unwrap();
-        if infos.next().is_some() {
-            panic!("BadMatrixMarketFile");
-        }
-        (rows, cols, entries)
-    };
-    // one non-zero entry per non-empty line
-    let iter = std::iter::repeat_with(move || {
-        // skip empty lines (no comment line should appear)
-        'empty_lines: loop {
+impl Header {
+    fn read<R: BufRead + ?Sized>(reader: &mut R) -> Result<Self, IoError> {
+        // MatrixMarket format specifies lines of at most 1024 chars
+        let mut line = String::with_capacity(1024);
+
+        // Parse the header line, all tags are case insensitive.
+        reader.read_line(&mut line)?;
+        let (symmetry, data_type) = parse_header(&line.to_lowercase())?;
+
+        // The header is followed by any number of comment or empty lines, skip
+        loop {
             line.clear();
-            let len = reader.read_line(&mut line).unwrap();
-            // check for an all whitespace line
-            if len != 0 && line.split_whitespace().next().is_none() {
-                continue 'empty_lines;
+            if reader.read_line(&mut line)? == 0 {
+                return Err(BadMatrixMarketFile);
             }
-            break;
+            if !line.starts_with('%') && !line.trim().is_empty() {
+                break;
+            }
+        }
+        // rows cols entries
+        let sizes: Result<Vec<usize>, _> = line.split_whitespace().map(|x| x.parse()).collect();
+        let Ok(&[rows, cols, entries]) = sizes.as_deref() else {
+            return Err(BadMatrixMarketFile);
+        };
+        Ok(Self {
+            data_type,
+            symmetry,
+            rows,
+            cols,
+            entries,
+        })
+    }
+}
+
+struct Entries<'a, T> {
+    reader: &'a mut dyn BufRead,
+    line: String,
+    remaining: usize,
+    shape: (usize, usize),
+    value: PhantomData<T>,
+}
+
+impl<T: FromStr> Entries<'_, T> {
+    fn read(&mut self) -> Result<(usize, usize, T), IoError> {
+        // skip empty lines (no comment line should appear)
+        loop {
+            self.line.clear();
+            if self.reader.read_line(&mut self.line)? == 0 {
+                return Err(BadMatrixMarketFile);
+            }
+            if !self.line.trim().is_empty() {
+                break;
+            }
         }
         // Non-zero entries are lines of the form:
         // row col value
-        // if the data type is integer of real, and
-        // row col real imag
-        // if the data type is complex.
         // Again, this is with arbitrary amounts of whitespace
-        let mut entry = line.split_whitespace();
-        let row = entry
-            .next()
-            .ok_or(BadMatrixMarketFile)
-            .and_then(|s| s.parse::<usize>().or(Err(BadMatrixMarketFile)))
-            .unwrap();
-        let col = entry
-            .next()
-            .ok_or(BadMatrixMarketFile)
-            .and_then(|s| s.parse::<usize>().or(Err(BadMatrixMarketFile)))
-            .unwrap();
+        let mut entry = self.line.split_whitespace();
         // MatrixMarket indices are 1-based
-        let row = row.checked_sub(1).ok_or(BadMatrixMarketFile).unwrap();
-        let col = col.checked_sub(1).ok_or(BadMatrixMarketFile).unwrap();
-        let val: T = entry
-            .next()
-            .ok_or(BadMatrixMarketFile)
-            .and_then(|s| s.parse::<T>().or(Err(BadMatrixMarketFile)))
-            .unwrap();
-
-        if entry.next().is_some() {
-            panic!("BadMatrixMarketFile");
+        let mut index = |n: usize| {
+            let index = entry.next()?.parse::<usize>().ok()?.checked_sub(1)?;
+            (index < n).then_some(index)
+        };
+        let row = index(self.shape.0).ok_or(BadMatrixMarketFile)?;
+        let col = index(self.shape.1).ok_or(BadMatrixMarketFile)?;
+        let value = entry.next().and_then(|x| x.parse().ok());
+        match (value, entry.next()) {
+            (Some(value), None) => Ok((row, col, value)),
+            _ => Err(BadMatrixMarketFile),
         }
-        (row, col, val)
-    })
-    .take(entries);
-    (rows, cols, iter)
-}
-
-fn read_matrix_market_from_bufread<R>(reader: &mut R) -> Result<ArrayData, IoError>
-where
-    R: io::BufRead,
-{
-    let (sym_mode, data_type) = read_header(reader)?;
-    if data_type == DataType::Complex {
-        // we currently don't support complex
-        return Err(UnsupportedMatrixMarketFormat);
-    }
-    if sym_mode == SymmetryMode::Hermitian {
-        // support for Hermitian requires complex support
-        return Err(UnsupportedMatrixMarketFormat);
-    }
-    match data_type {
-        DataType::Integer => {
-            let (shape, row, col, data) = read_mtx_body::<i64, _>(reader, sym_mode)?;
-            let cs = CsMatI::new(shape, row, col, data);
-            let dynamic = DynIndSparseMatrix::from(DynSparseMatrix::from(cs));
-            Ok(ArrayData::from(dynamic))
-        }
-        DataType::Real => {
-            let (shape, row, col, data) = read_mtx_body::<f64, _>(reader, sym_mode)?;
-            let cs = CsMatI::new(shape, row, col, data);
-            let dynamic = DynIndSparseMatrix::from(DynSparseMatrix::from(cs));
-            Ok(ArrayData::from(dynamic))
-        }
-        DataType::Complex => unreachable!(),
     }
 }
 
-type MatrixMarketData<T> = ((usize, usize), Vec<u64>, Vec<u64>, Vec<T>);
+impl<T: FromStr> Iterator for Entries<'_, T> {
+    type Item = Result<(usize, usize, T), IoError>;
 
-fn read_mtx_body<T, R>(
-    reader: &mut R,
-    sym_mode: SymmetryMode,
-) -> Result<MatrixMarketData<T>, IoError>
-where
-    R: io::BufRead,
-    T: Copy + std::str::FromStr,
-{
-    // MatrixMarket format specifies lines of at most 1024 chars
-    let mut line = String::with_capacity(1024);
-
-    // The header is followed by any number of comment or empty lines, skip
-    'header: loop {
-        line.clear();
-        let len = reader.read_line(&mut line)?;
-        if len == 0 || line.starts_with('%') {
-            continue 'header;
-        }
-        break;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.remaining = self.remaining.checked_sub(1)?;
+        Some(self.read())
     }
-    // read shape and number of entries
-    // this is a line like:
-    // rows cols entries
-    // with arbitrary amounts of whitespace
-    let (rows, cols, entries) = {
-        let mut infos = line
-            .split_whitespace()
-            .filter_map(|s| s.parse::<u64>().ok());
-        let rows = infos.next().ok_or(BadMatrixMarketFile)?;
-        let cols = infos.next().ok_or(BadMatrixMarketFile)?;
-        let entries = infos.next().ok_or(BadMatrixMarketFile)?;
-        if infos.next().is_some() {
-            return Err(BadMatrixMarketFile);
-        }
-        (rows, cols, entries)
-    };
-    let nnz_max = if sym_mode == SymmetryMode::General {
-        entries as usize
-    } else {
-        2 * entries as usize
-    };
-    let mut row_inds = Vec::with_capacity(nnz_max);
-    let mut col_inds = Vec::with_capacity(nnz_max);
-    let mut data = Vec::with_capacity(nnz_max);
-    // one non-zero entry per non-empty line
-    for _ in 0..entries {
-        // skip empty lines (no comment line should appear)
-        'empty_lines: loop {
-            line.clear();
-            let len = reader.read_line(&mut line)?;
-            // check for an all whitespace line
-            if len != 0 && line.split_whitespace().next().is_none() {
-                continue 'empty_lines;
-            }
-            break;
-        }
-        // Non-zero entries are lines of the form:
-        // row col value
-        // if the data type is integer of real, and
-        // row col real imag
-        // if the data type is complex.
-        // Again, this is with arbitrary amounts of whitespace
-        let mut entry = line.split_whitespace();
-        let row = entry
-            .next()
-            .ok_or(BadMatrixMarketFile)
-            .and_then(|s| s.parse::<u64>().or(Err(BadMatrixMarketFile)))?;
-        let col = entry
-            .next()
-            .ok_or(BadMatrixMarketFile)
-            .and_then(|s| s.parse::<u64>().or(Err(BadMatrixMarketFile)))?;
-        // MatrixMarket indices are 1-based
-        let row = row.checked_sub(1).ok_or(BadMatrixMarketFile)?;
-        let col = col.checked_sub(1).ok_or(BadMatrixMarketFile)?;
-        let val: T = entry
-            .next()
-            .ok_or(BadMatrixMarketFile)
-            .and_then(|s| s.parse::<T>().or(Err(BadMatrixMarketFile)))?;
-        row_inds.push(row);
-        col_inds.push(col);
-        data.push(val);
-        if sym_mode != SymmetryMode::General && row != col {
-            if sym_mode == SymmetryMode::Hermitian {
-                unreachable!();
-            } else {
-                row_inds.push(col);
-                col_inds.push(row);
-                data.push(val);
-            }
-        }
-        if sym_mode == SymmetryMode::SkewSymmetric && row == col {
-            return Err(BadMatrixMarketFile);
-        }
-        if entry.next().is_some() {
-            return Err(BadMatrixMarketFile);
-        }
-    }
-
-    Ok(((rows as usize, cols as usize), row_inds, col_inds, data))
-}
-
-fn read_header<R>(reader: &mut R) -> Result<(SymmetryMode, DataType), IoError>
-where
-    R: io::BufRead,
-{
-    // MatrixMarket format specifies lines of at most 1024 chars
-    let mut line = String::with_capacity(1024);
-
-    // Parse the header line, all tags are case insensitive.
-    reader.read_line(&mut line)?;
-    let header = line.to_lowercase();
-    parse_header(&header)
 }
 
 fn parse_header(header: &str) -> Result<(SymmetryMode, DataType), IoError> {
@@ -417,10 +359,10 @@ fn parse_header(header: &str) -> Result<(SymmetryMode, DataType), IoError> {
     };
     let sym_mode = if header.contains("general") {
         SymmetryMode::General
-    } else if header.contains("symmetric") {
-        SymmetryMode::Symmetric
     } else if header.contains("skew-symmetric") {
         SymmetryMode::SkewSymmetric
+    } else if header.contains("symmetric") {
+        SymmetryMode::Symmetric
     } else if header.contains("hermitian") {
         SymmetryMode::Hermitian
     } else {

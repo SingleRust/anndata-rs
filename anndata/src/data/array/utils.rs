@@ -1,10 +1,10 @@
 use crate::ArrayData;
 use crate::backend::{
-    Backend, BackendData, DatasetOp, GroupOp, WriteConfig, get_default_write_config,
+    AttributeOp, Backend, BackendData, DatasetOp, GroupOp, WriteConfig, get_default_write_config,
 };
 use crate::data::{SelectInfoElem, Shape};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use itertools::Itertools;
 use num::Integer;
 use num::traits::{FromPrimitive, ToPrimitive};
@@ -19,7 +19,7 @@ pub enum FormatError {
     NonmonotonicMinorIndices,
     DuplicateEntry,
 }
-use ndarray::{Array2, ArrayView, RemoveAxis};
+use ndarray::{Array2, ArrayView, ArrayView1, RemoveAxis};
 use smallvec::SmallVec;
 
 use super::CsrNonCanonical;
@@ -28,7 +28,9 @@ pub struct ExtendableDataset<B: Backend, T> {
     dataset: B::Dataset,
     capacity: Shape,
     size: Shape,
-    elem_type: std::marker::PhantomData<T>,
+    block_size: Shape,
+    /// Rest of a 1-D array that does not fill a chunk yet.
+    pending: Vec<T>,
 }
 
 impl<B: Backend, T: BackendData> ExtendableDataset<B, T> {
@@ -36,20 +38,18 @@ impl<B: Backend, T: BackendData> ExtendableDataset<B, T> {
     where
         G: GroupOp<B>,
     {
-        let block_size = alloc_block_size_with_shape(&capacity, 16384);
-        let dataset = group.new_empty_dataset::<T>(
-            name,
-            &capacity,
-            WriteConfig {
-                block_size: Some(block_size),
-                ..get_default_write_config()
-            },
-        )?;
+        let block_size = B::chunk_shape_for_blocks(&capacity, T::DTYPE);
+        let config = WriteConfig {
+            block_size: Some(block_size.clone()),
+            ..get_default_write_config()
+        };
+        let dataset = group.new_empty_dataset::<T>(name, &capacity, config)?;
         Ok(Self {
             dataset,
             size: std::iter::repeat_n(0, capacity.ndim()).collect(),
             capacity,
-            elem_type: std::marker::PhantomData,
+            block_size,
+            pending: Vec::new(),
         })
     }
 
@@ -88,6 +88,28 @@ impl<B: Backend, T: BackendData> ExtendableDataset<B, T> {
         axis: usize,
         data: ArrayView<'a, T, D>,
     ) -> Result<()> {
+        if data.ndim() != 1 {
+            return self.write(axis, data);
+        }
+        let data = data.as_standard_layout();
+        let mut data = data.as_slice().unwrap();
+        let chunk = self.block_size[0].max(1);
+        if !self.pending.is_empty() {
+            let (start, rest) = data.split_at(data.len().min(chunk - self.pending.len()));
+            self.pending.extend_from_slice(start);
+            if self.pending.len() < chunk {
+                return Ok(());
+            }
+            let pending = std::mem::take(&mut self.pending);
+            self.write(0, ArrayView1::from(&pending))?;
+            data = rest;
+        }
+        let (full, rest) = data.split_at(data.len() / chunk * chunk);
+        self.pending.extend_from_slice(rest);
+        self.write(0, ArrayView1::from(full))
+    }
+
+    fn write<'a, D: RemoveAxis>(&mut self, axis: usize, data: ArrayView<'a, T, D>) -> Result<()> {
         if !data.is_empty() {
             let (new_size, slice): (Vec<usize>, SmallVec<[SelectInfoElem; 3]>) = self
                 .size
@@ -106,8 +128,8 @@ impl<B: Backend, T: BackendData> ExtendableDataset<B, T> {
                     }
                 })
                 .unzip();
-            let new_size = new_size.into();
-            self.check_or_grow(&new_size, 10000)?;
+            let new_size: Shape = new_size.into();
+            self.check_or_grow(&new_size, new_size[axis].max(10000))?;
             self.dataset
                 .write_array_slice(data.into(), slice.as_ref())?;
             self.size = new_size;
@@ -116,6 +138,20 @@ impl<B: Backend, T: BackendData> ExtendableDataset<B, T> {
     }
 
     pub fn finish(mut self) -> Result<B::Dataset> {
+        let pending = std::mem::take(&mut self.pending);
+        if self.size[0] == 0 && !pending.is_empty() && self.block_size[0] > 16384 {
+            // One smaller chunk, as chunks are stored in full
+            let (store, path) = (self.dataset.store()?, self.dataset.path());
+            let name = path.to_str().context("invalid path")?;
+            self.capacity = pending.len().into();
+            store.delete(name)?;
+            let config = WriteConfig {
+                block_size: Some(self.capacity.clone()),
+                ..get_default_write_config()
+            };
+            self.dataset = store.new_empty_dataset::<T>(name, &self.capacity, config)?;
+        }
+        self.write(0, ArrayView1::from(&pending))?;
         self.dataset.reshape(&self.size)?;
         Ok(self.dataset)
     }

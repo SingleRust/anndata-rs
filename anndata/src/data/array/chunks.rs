@@ -1,8 +1,10 @@
 use crate::backend::{AttributeOp, Backend, BackendData, DataContainer, GroupOp, ScalarType};
 use crate::data::SparseMatrixLayoutE;
+use crate::data::data_traits::SparseMatrixLayout;
 use crate::data::{ArrayData, array::DynArray, array::utils::ExtendableDataset};
 use crate::{ArrayElem, Selectable};
 
+use super::sparse::write_indptr;
 use super::{CsrNonCanonical, DynCsrNonCanonical, DynIndSparseMatrix, DynSparseMatrix};
 use crate::backend::get_default_write_config;
 use anyhow::{Context, Result, bail};
@@ -155,8 +157,7 @@ impl<B: Backend> CsrMatrixBuilder<B> {
         self.indices.finish()?;
         self.data.finish()?;
         self.indptr.push(self.nnz);
-        self.group
-            .new_array_dataset("indptr", self.indptr.into(), get_default_write_config())?;
+        write_indptr(&self.group, &self.indptr, ScalarType::I64)?;
         self.group.new_attr(
             "shape",
             [self.num_rows as u64, self.num_cols.unwrap_or(0) as u64].as_slice(),
@@ -697,7 +698,7 @@ impl<N: BackendData + std::fmt::Debug, T: BackendData + SpIndex + num::Integer +
     ArrayChunk for CsMatI<N, T, u64>
 {
     fn write_by_chunk<B, G, I>(
-        mut iter: I,
+        iter: I,
         location: &G,
         name: &str,
         format: Option<SparseMatrixLayoutE>,
@@ -707,9 +708,13 @@ impl<N: BackendData + std::fmt::Debug, T: BackendData + SpIndex + num::Integer +
         B: Backend,
         G: GroupOp<B>,
     {
+        let mut iter = iter.peekable();
         let format = match format {
             Some(f) => f,
-            None => bail!("Writing a sparse matrix requires passing a format type!"),
+            None => iter
+                .peek()
+                .context("input iterator is empty")?
+                .get_sparse_layout(),
         };
 
         let (encoding, format) = match format {
@@ -725,8 +730,7 @@ impl<N: BackendData + std::fmt::Debug, T: BackendData + SpIndex + num::Integer +
         group.new_attr("encoding-version", "0.1.0")?;
         group.new_attr("h5sparse_format", format)?;
 
-        let mut indptr: ExtendableDataset<B, u64> =
-            ExtendableDataset::with_capacity(&group, "indptr", 1000.into())?;
+        let mut indptr: Vec<u64> = Vec::new();
         let mut data: ExtendableDataset<B, N> =
             ExtendableDataset::with_capacity(&group, "data", 1000.into())?;
         let mut indices: ExtendableDataset<B, T> =
@@ -735,8 +739,6 @@ impl<N: BackendData + std::fmt::Debug, T: BackendData + SpIndex + num::Integer +
         let mut num_rows = 0;
         let mut num_cols: Option<usize> = None;
         let mut nnz = 0;
-
-        let mut indptr_workspace: Vec<u64> = Vec::new();
 
         iter.try_for_each(|mat| {
             if format != if mat.is_csr() { "csr" } else { "csc" } {
@@ -755,16 +757,11 @@ impl<N: BackendData + std::fmt::Debug, T: BackendData + SpIndex + num::Integer +
                 let prev_cols = num_cols.unwrap_or(0);
                 num_cols = Some(prev_cols + c);
 
-                let in_ptr_raw = mat.indptr();
-                let (indptr_, indices_, data_) =
-                    (in_ptr_raw.raw_storage(), mat.indices(), mat.data());
+                let indptr_ = mat.indptr();
+                let indptr_ = indptr_.to_proper();
+                let (indices_, data_) = (mat.indices(), mat.data());
 
-                indptr_workspace.clear();
-                indptr_workspace.extend(indptr_[..indptr_.len() - 1].iter().map(|&x| x + nnz));
-                indptr.extend(
-                    0,
-                    ArrayView1::from_shape(indptr_workspace.len(), &indptr_workspace)?,
-                )?;
+                indptr.extend(indptr_[..indptr_.len() - 1].iter().map(|&x| x + nnz));
 
                 nnz += *indptr_.last().unwrap_or(&0);
 
@@ -778,16 +775,11 @@ impl<N: BackendData + std::fmt::Debug, T: BackendData + SpIndex + num::Integer +
                 }
                 if num_cols.unwrap() == c {
                     num_rows += mat.rows();
-                    let in_ptr_raw = mat.indptr();
-                    let (indptr_, indices_, data_) =
-                        (in_ptr_raw.raw_storage(), mat.indices(), mat.data());
+                    let indptr_ = mat.indptr();
+                    let indptr_ = indptr_.to_proper();
+                    let (indices_, data_) = (mat.indices(), mat.data());
 
-                    indptr_workspace.clear();
-                    indptr_workspace.extend(indptr_[..indptr_.len() - 1].iter().map(|&x| x + nnz));
-                    indptr.extend(
-                        0,
-                        ArrayView1::from_shape(indptr_workspace.len(), &indptr_workspace)?,
-                    )?;
+                    indptr.extend(indptr_[..indptr_.len() - 1].iter().map(|&x| x + nnz));
 
                     nnz += *indptr_.last().unwrap_or(&0);
 
@@ -801,14 +793,8 @@ impl<N: BackendData + std::fmt::Debug, T: BackendData + SpIndex + num::Integer +
             Ok(())
         })?;
 
-        // Write the final nnz value for indptr
-        indptr_workspace.clear();
-        indptr_workspace.push(nnz);
-        indptr.extend(
-            0,
-            ArrayView1::from_shape(indptr_workspace.len(), &indptr_workspace)?,
-        )?;
-        indptr.finish()?;
+        indptr.push(nnz);
+        write_indptr(&group, &indptr, T::DTYPE)?;
         indices.finish()?;
         data.finish()?;
 

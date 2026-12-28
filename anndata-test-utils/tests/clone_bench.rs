@@ -1,8 +1,4 @@
-//! Manual benchmark isolating deep-clone cost by sparse index dtype.
-//!
-//! scipy defaults to `int32` indices; this crate is frequently used with `i64`.
-//! The same logical matrix then moves 1.5x the bytes, which shows up as a clone
-//! regression that is really a dtype difference. Run with:
+//! Manual benchmark: deep clone by sparse index type.
 //! ```text
 //! cargo test --release -p anndata-test-utils --test clone_bench -- --ignored --nocapture
 //! ```

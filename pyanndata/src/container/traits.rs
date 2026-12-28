@@ -183,7 +183,7 @@ impl<B: Backend> DataFrameElemTrait for DataFrameElem<B> {
         } else {
             let width = self.inner().width();
             let height = self.inner().height();
-            let shape = [width, height].as_slice().into();
+            let shape = [height, width].as_slice().into();
             let slice = to_select_info(subscript, &shape)?;
             let df = self.inner().select(slice.as_ref())?;
             Ok(PyDataFrame(df).into_pyobject(py)?)
@@ -215,7 +215,7 @@ impl<B: Backend> DataFrameElemTrait for StackedDataFrame<B> {
         } else {
             let width = self.width();
             let height = self.height();
-            let shape = [width, height].as_slice().into();
+            let shape = [height, width].as_slice().into();
             let slice = to_select_info(subscript, &shape)?;
             let df = self.select(slice.as_ref())?;
             Ok(PyDataFrame(df).into_pyobject(py)?)

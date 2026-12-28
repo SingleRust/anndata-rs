@@ -5,7 +5,7 @@ use crate::{
     StackedAxisArrays,
     anndata::elem_io::{new_mapping, open_layers, open_obsm, open_obsp, open_varm, open_varp},
     backend::DataType,
-    container::{ChunkedArrayElem, InnerDataFrameElem, StackedChunkedArrayElem},
+    container::{ChunkedArrayElem, InnerDataFrameElem, StackedChunkedArrayElem, write_placeholder},
     data::*,
 };
 
@@ -273,8 +273,10 @@ pub trait AnnDataOp {
                 });
 
             x_builders.into_iter().try_for_each(|(key, builder)| {
-                adatas.get(key).unwrap().0.x.swap(&builder.finish()?);
-                anyhow::Ok(())
+                let adata = &adatas.get(key).unwrap().0;
+                adata.x.swap(&builder.finish()?);
+                write_placeholder::<B>(&adata.file, "obs", adata.n_obs())?;
+                write_placeholder::<B>(&adata.file, "var", adata.n_vars())
             })?;
         }
 
@@ -497,7 +499,8 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
         match obs_lock.try_set(shape[0]).and(vars_lock.try_set(shape[1])) {
             Ok(_) => {
                 self.x.swap(&new_elem);
-                Ok(())
+                write_placeholder::<B>(&self.file, "obs", shape[0])?;
+                write_placeholder::<B>(&self.file, "var", shape[1])
             }
             Err(e) => {
                 new_elem.clear()?;
@@ -522,7 +525,8 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
             let new_elem = ArrayElem::try_from(data.write(&self.file, "X")?)?;
             self.x.swap(&new_elem);
         }
-        Ok(())
+        write_placeholder::<B>(&self.file, "obs", shape[0])?;
+        write_placeholder::<B>(&self.file, "var", shape[1])
     }
 
     fn del_x(&self) -> Result<()> {
@@ -591,7 +595,7 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
         } else {
             self.obs.inner().set_index(index)?;
         }
-        Ok(())
+        self.obsm.update_row_names()
     }
 
     fn set_var_names(&self, index: DataFrameIndex) -> Result<()> {
@@ -602,7 +606,7 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
         } else {
             self.var.inner().set_index(index)?;
         }
-        Ok(())
+        self.varm.update_row_names()
     }
 
     fn obs_ix<'a, I: IntoIterator<Item = &'a str>>(&self, names: I) -> Result<Vec<usize>> {
@@ -651,6 +655,7 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
             if self.obs.is_none() {
                 self.obs
                     .insert(InnerDataFrameElem::new(&self.file, "obs", None, &obs)?);
+                self.obsm.update_row_names()?;
             } else {
                 self.obs.inner().save(obs)?;
             }
@@ -665,6 +670,7 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
             if self.var.is_none() {
                 self.var
                     .insert(InnerDataFrameElem::new(&self.file, "var", None, &var)?);
+                self.varm.update_row_names()?;
             } else {
                 self.var.inner().save(var)?;
             }
@@ -673,11 +679,13 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
     }
 
     fn del_obs(&self) -> Result<()> {
-        self.get_obs().clear()
+        self.get_obs().clear()?;
+        write_placeholder::<B>(&self.file, "obs", self.n_obs())
     }
 
     fn del_var(&self) -> Result<()> {
-        self.get_var().clear()
+        self.get_var().clear()?;
+        write_placeholder::<B>(&self.file, "var", self.n_vars())
     }
 
     fn uns(&self) -> Self::ElemCollectionRef<'_> {

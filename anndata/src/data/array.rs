@@ -308,6 +308,58 @@ fn read_csr_with_types<B: Backend>(
     crate::macros::dyn_index_match!(index_dtype, ScalarType, index_fun)
 }
 
+fn read_select_csr_with_types<B: Backend, S: AsRef<SelectInfoElem>>(
+    container: &DataContainer<B>,
+    value_dtype: ScalarType,
+    index_dtype: ScalarType,
+    shape: &Shape,
+    info: &[S],
+) -> Result<ArrayData> {
+    macro_rules! index_fun {
+        ($index_type:ident, $index_variant:ident) => {{
+            macro_rules! value_fun {
+                ($value_type:ident, $value_variant:ident) => {
+                    sparse::read_select_csr_any::<B, $value_type, $index_type, S>(
+                        container, shape, info,
+                    )
+                };
+            }
+            crate::macros::dyn_match_new!(value_dtype, ScalarType, value_fun)
+        }};
+    }
+    crate::macros::dyn_index_match!(index_dtype, ScalarType, index_fun)
+}
+
+impl ArrayData {
+    /// Read a part with known type and shape. Looking them up is slow.
+    pub(crate) fn read_select_as<B, S>(
+        container: &DataContainer<B>,
+        dtype: DataType,
+        shape: &Shape,
+        info: &[S],
+    ) -> Result<Self>
+    where
+        B: Backend,
+        S: AsRef<SelectInfoElem>,
+    {
+        match dtype {
+            DataType::Categorical | DataType::Array(_) => {
+                DynArray::read_select(container, info).map(ArrayData::Array)
+            }
+            DataType::CsrMatrix(value_dtype, index_dtype) => {
+                read_select_csr_with_types(container, value_dtype, index_dtype, shape, info)
+            }
+            DataType::CscMatrix(_, _) => {
+                DynIndSparseMatrix::read_select(container, info).map(ArrayData::CscMatrix)
+            }
+            DataType::DataFrame => {
+                DataFrame::read_select(container, info).map(ArrayData::DataFrame)
+            }
+            ty => bail!("Cannot read type '{ty:?}' as matrix data"),
+        }
+    }
+}
+
 impl Readable for ArrayData {
     fn read<B: Backend>(container: &DataContainer<B>) -> Result<Self> {
         match container.encoding_type()? {
@@ -315,10 +367,10 @@ impl Readable for ArrayData {
                 DynArray::read(container).map(ArrayData::Array)
             }
             DataType::CsrMatrix(value_dtype, index_dtype) => {
-                // The fallback covers index types `CsMatI` does not support.
-                read_csr_with_types(container, value_dtype, index_dtype).or_else(|_| {
-                    DynCsrNonCanonical::read(container).map(ArrayData::CsrNonCanonical)
-                })
+                // Fallback for index types `CsMatI` lacks.
+                run_isolated(|| read_csr_with_types(container, value_dtype, index_dtype)).or_else(
+                    |_| DynCsrNonCanonical::read(container).map(ArrayData::CsrNonCanonical),
+                )
             }
             DataType::CscMatrix(value_dtype, index_dtype) => {
                 DynIndSparseMatrix::read_with_types(container, value_dtype, index_dtype)
@@ -490,21 +542,11 @@ impl ReadableArray for ArrayData {
         B: Backend,
         S: AsRef<SelectInfoElem>,
     {
-        match container.encoding_type()? {
-            DataType::Categorical | DataType::Array(_) => {
-                DynArray::read_select(container, info).map(ArrayData::Array)
-            }
-            DataType::CsrMatrix(_, _) => {
-                DynIndSparseMatrix::read_select(container, info).map(ArrayData::CsrMatrix)
-            }
-            DataType::CscMatrix(_, _) => {
-                DynIndSparseMatrix::read_select(container, info).map(ArrayData::CscMatrix)
-            }
-            DataType::DataFrame => {
-                DataFrame::read_select(container, info).map(ArrayData::DataFrame)
-            }
-            ty => bail!("Cannot read type '{ty:?}' as matrix data"),
+        if info.iter().all(|x| x.as_ref().is_full()) {
+            return Self::read(container);
         }
+        let shape = Self::get_shape(container)?;
+        Self::read_select_as(container, container.encoding_type()?, &shape, info)
     }
 }
 impl WritableArray for ArrayData {}

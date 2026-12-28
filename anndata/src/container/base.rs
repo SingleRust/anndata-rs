@@ -1,17 +1,21 @@
 use crate::{
-    backend::{AttributeOp, Backend, DataContainer, DataType, GroupOp},
+    backend::{
+        AttributeOp, Backend, DataContainer, DataType, DatasetOp, GroupOp, run_isolated,
+        run_on_elements,
+    },
     data::index::VecVecIndex,
     data::*,
 };
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use indexmap::set::IndexSet;
 use itertools::Itertools;
+use ndarray::Array1;
 use num::integer::div_rem;
 use parking_lot::{Mutex, MutexGuard};
 use polars::{
     frame::DataFrame,
-    prelude::{Column, IntoColumn, IntoLazy, UnionArgs, concat},
+    prelude::{Column, IntoColumn},
 };
 use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use smallvec::SmallVec;
@@ -115,6 +119,51 @@ impl<T> DerefMut for Inner<'_, T> {
     }
 }
 
+/// Marks an `obs` or `var` that was never set.
+const PLACEHOLDER: &str = "is_placeholder";
+
+pub(crate) fn is_placeholder<B: Backend>(container: &DataContainer<B>) -> bool {
+    container.get_attr(PLACEHOLDER).unwrap_or(false)
+}
+
+/// Write an empty `obs` or `var` if there is none.
+///
+/// - Python cannot open files without them.
+/// - Ignored when reading.
+/// - Integer names: small, and Python converts them.
+pub(crate) fn write_placeholder<B: Backend>(file: &B::Store, name: &str, n: usize) -> Result<()> {
+    const INDEX: &str = "index";
+    // Elements can be added in parallel.
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock();
+    let group = if file.exists(name)? {
+        let container = DataContainer::<B>::open(file, name)?;
+        if !is_placeholder(&container) {
+            return Ok(());
+        }
+        let group = file.open_group(name)?;
+        if group.exists(INDEX)? {
+            if group.open_dataset(INDEX)?.shape()[0] == n {
+                return Ok(());
+            }
+            group.delete(INDEX)?;
+        }
+        group
+    } else {
+        let mut group = file.new_group(name)?;
+        DataFrame::empty().metadata().save(&mut group)?;
+        group.new_attr("_index", INDEX)?;
+        group.new_attr(PLACEHOLDER, true)?;
+        group
+    };
+    let numbers = Array1::from_iter(0..n as i64);
+    let mut index = numbers.write(&group, INDEX)?;
+    // Lets older versions of this library read it.
+    index.new_attr("index_type", "range")?;
+    index.new_attr("start", 0)?;
+    index.new_attr("end", n as u64)
+}
+
 #[derive(Debug)]
 pub struct InnerDataFrameElem<B: Backend> {
     element: Option<DataFrame>,
@@ -135,6 +184,10 @@ impl<B: Backend> InnerDataFrameElem<B> {
             df.height() == 0 || index.len() == df.height(),
             "cannot create dataframe element as lengths of index and dataframe differ"
         );
+        if location.exists(name)? {
+            // Only a placeholder can be here.
+            location.delete(name)?;
+        }
         let mut container = df.write(location, name)?;
         index.overwrite(&mut container)?;
 
@@ -349,9 +402,9 @@ impl<B: Backend> InnerElem<B> {
     }
 
     pub(crate) fn save(&mut self, data: Data) -> Result<()> {
-        let new = data.overwrite(std::mem::take(&mut self.container))?;
-        let _ = std::mem::replace(&mut self.container, new);
-        self.dtype = data.data_type();
+        self.container = data.overwrite(std::mem::take(&mut self.container))?;
+        // Index type can differ between file and memory.
+        self.dtype = self.container.encoding_type()?;
         if self.element.is_some() {
             self.element = Some(data);
         }
@@ -452,12 +505,23 @@ impl<B: Backend> InnerArrayElem<B> {
     }
 
     pub(crate) fn save(&mut self, data: ArrayData) -> Result<()> {
-        let new = data.overwrite(std::mem::take(&mut self.container))?;
-        let _ = std::mem::replace(&mut self.container, new);
-        self.dtype = data.data_type();
+        self.container = data.overwrite(std::mem::take(&mut self.container))?;
+        // Index type can differ between file and memory.
+        self.dtype = self.container.encoding_type()?;
         self.shape = data.shape();
         if self.element.is_some() {
             self.element = Some(data);
+        }
+        Ok(())
+    }
+
+    /// Set the row names. Only data frames have them.
+    pub(crate) fn set_row_names(&mut self, names: &DataFrameIndex) -> Result<()> {
+        if self.dtype == DataType::DataFrame && self.shape[0] == names.len() {
+            let mut index = names.clone();
+            // Avoids a clash with column names.
+            index.index_name = self.container.get_attr("_index")?;
+            index.overwrite(&mut self.container)?;
         }
         Ok(())
     }
@@ -479,7 +543,9 @@ impl<B: Backend> InnerArrayElem<B> {
         } else {
             match self.element.as_ref() {
                 Some(data) => Ok(data.select(selection)),
-                None => ArrayData::read_select(&self.container, selection),
+                None => {
+                    ArrayData::read_select_as(&self.container, self.dtype, &self.shape, selection)
+                }
             }
         }
     }
@@ -504,9 +570,10 @@ impl<B: Backend> InnerArrayElem<B> {
             None => ArrayData::read_select(&self.container, selection)?,
         };
 
+        self.container = data.overwrite(std::mem::take(&mut self.container))?;
+        // Index type can differ between file and memory.
+        self.dtype = self.container.encoding_type()?;
         self.shape = data.shape();
-        let new = data.overwrite(std::mem::take(&mut self.container))?;
-        let _ = std::mem::replace(&mut self.container, new);
         if self.element.is_some() {
             self.element = Some(data);
         }
@@ -665,42 +732,37 @@ impl<B: Backend> StackedDataFrame<B> {
     where
         S: AsRef<SelectInfoElem>,
     {
+        ensure!(selection.len() == 2, "a data frame has two axes");
         let (indices, mapping) = self.index.split_select(selection[0].as_ref());
-        let dfs = self
-            .elems
+        let columns = SelectInfoElemBounds::new(&selection[1], self.width());
+        let names = columns
             .iter()
-            .enumerate()
-            .flat_map(|(i, el)| {
-                indices.get(&i).and_then(|idx| {
-                    let select: SmallVec<[_; 3]> = std::iter::once(idx)
-                        .chain(selection[1..].iter().map(|x| x.as_ref()))
-                        .collect();
-                    el.lock()
-                        .as_mut()
-                        .map(|x| x.select(select.as_slice()).unwrap().lazy())
-                })
-            })
-            .collect::<Vec<_>>();
-        let df = concat(
-            &dfs,
-            UnionArgs {
-                parallel: true,
-                rechunk: true,
-                ..Default::default()
-            },
-        )?
-        .collect()?;
-        if let Some(m) = mapping {
-            let select: SmallVec<[SelectInfoElem; 3]> = std::iter::once(m.into())
-                .chain(std::iter::repeat_n(
-                    (..).into(),
-                    selection.as_ref().len() - 1,
-                ))
-                .collect();
-            Ok(Selectable::select(&df, select.as_slice()))
-        } else {
-            Ok(df)
+            .map(|i| self.column_names.get_index(i))
+            .collect::<Option<Vec<_>>>()
+            .context("column index is out of bounds")?;
+        // Not lazy: the polars thread pool hangs in forked processes.
+        let mut dfs = self.elems.iter().enumerate().filter_map(|(i, el)| {
+            let rows = indices.get(&i)?.clone();
+            let mut el = el.lock();
+            Some(el.as_mut()?.data().and_then(|df| {
+                // Files can have more columns, in another order.
+                let columns = names
+                    .iter()
+                    .map(|name| Ok(df.try_get_column_index(name)?))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Selectable::select(df, &[rows, columns.into()]))
+            }))
+        });
+        let mut df = dfs.next().context("nothing was selected")??;
+        for next in dfs {
+            df.vstack_mut(&next?)?;
         }
+        let columns = run_isolated(|| df.columns().par_iter().map(|x| x.rechunk()).collect());
+        let df = DataFrame::new(df.height(), columns)?;
+        Ok(match mapping {
+            Some(m) => Selectable::select_axis(&df, 0, SelectInfoElem::from(reverse_mapping(m))),
+            None => df,
+        })
     }
 
     // TODO: this is not efficient, we should use the index to select the columns
@@ -770,11 +832,13 @@ impl<B: Backend> InnerStackedArrayElem<B> {
         let data = if self.is_none() {
             None
         } else {
-            let array = self
-                .elems
-                .par_iter()
-                .flat_map(|x| x.lock().as_mut().map(|i| i.data()))
-                .collect::<Vec<_>>()
+            let arrays: Vec<_> = run_on_elements(|| {
+                self.elems
+                    .par_iter()
+                    .flat_map(|x| x.lock().as_mut().map(|i| i.data()))
+                    .collect()
+            });
+            let array = arrays
                 .into_iter()
                 .process_results(|x| Stackable::vstack(x).unwrap())?;
             Some(array.try_into().map_err(Into::into)?)
@@ -852,19 +916,21 @@ impl<B: Backend> InnerStackedArrayElem<B> {
             None
         } else {
             let (indices, mapping) = self.index.split_select(selection[0].as_ref());
-            let array: ArrayData = self
-                .elems
-                .par_iter()
-                .enumerate()
-                .flat_map(|(i, el)| {
-                    indices.get(&i).map(|idx| {
-                        let select: SmallVec<[_; 3]> = std::iter::once(idx)
-                            .chain(selection[1..].iter().map(|x| x.as_ref()))
-                            .collect();
-                        el.inner().select(select.as_slice())
+            let arrays: Vec<_> = run_on_elements(|| {
+                self.elems
+                    .par_iter()
+                    .enumerate()
+                    .flat_map(|(i, el)| {
+                        indices.get(&i).map(|idx| {
+                            let select: SmallVec<[_; 3]> = std::iter::once(idx)
+                                .chain(selection[1..].iter().map(|x| x.as_ref()))
+                                .collect();
+                            el.inner().select(select.as_slice())
+                        })
                     })
-                })
-                .collect::<Vec<_>>()
+                    .collect()
+            });
+            let array: ArrayData = arrays
                 .into_iter()
                 .process_results(|x| Stackable::vstack(x).unwrap())?;
             if let Some(m) = mapping {

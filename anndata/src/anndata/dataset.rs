@@ -188,7 +188,7 @@ impl<B: Backend> AnnDataSet<B> {
             .iter()
             .map(|x| {
                 let mut filename = x.filename();
-                if use_absolute_path {
+                if use_absolute_path && !is_url(&filename) {
                     filename = std::fs::canonicalize(filename).unwrap()
                 }
                 filename.display().to_string()
@@ -252,7 +252,7 @@ impl<B: Backend> AnnDataSet<B> {
         let files: Vec<_> = adata_files
             .into_iter()
             .map(|(_, path)| {
-                if path.is_absolute() {
+                if path.is_absolute() || is_url(&path) {
                     B::open(path)
                 } else {
                     B::open(file_path.parent().unwrap_or(Path::new("./")).join(path))
@@ -315,6 +315,10 @@ impl<B: Backend> AnnDataSet<B> {
         }
         Ok(())
     }
+}
+
+fn is_url(path: &Path) -> bool {
+    path.to_str().is_some_and(|x| x.contains("://"))
 }
 
 /// Update the locations of AnnData files.

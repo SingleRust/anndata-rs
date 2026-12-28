@@ -293,7 +293,7 @@ impl Iterator for Interval {
 #[derive(Clone, Debug)]
 pub struct List<K> {
     pub items: Vec<K>,
-    /// Built on the first lookup, as most indices are never searched.
+    /// Built on first lookup.
     index_map: OnceLock<HashMap<K, usize>>,
 }
 
@@ -363,53 +363,25 @@ impl VecVecIndex {
         }
     }
 
-    pub fn split_slice(&self, slice: &Slice) -> HashMap<usize, SelectInfoElem> {
-        let bounded = SliceBounds::new(slice, self.len());
-        let (outer_start, inner_start) = self.ix(&bounded.start);
-        let (outer_end, inner_end) = self.ix(&bounded.end);
-        let mut res = HashMap::new();
-        if outer_start == outer_end {
-            res.insert(
-                outer_start,
-                Slice {
-                    start: inner_start as isize,
-                    end: Some(inner_end as isize),
+    fn split_slice(&self, slice: &Slice) -> HashMap<usize, SelectInfoElem> {
+        let bounds = SliceBounds::new(slice, self.len());
+        let step = slice.step as usize;
+        let split = |(i, part): (usize, &[usize])| {
+            let (part_start, part_end) = (part[0], part[1]);
+            // The step continues across parts.
+            let skipped = part_start.saturating_sub(bounds.start).div_ceil(step);
+            let start = bounds.start + skipped * step;
+            let end = bounds.end.min(part_end);
+            (start < end).then(|| {
+                let selected = Slice {
+                    start: (start - part_start) as isize,
+                    end: (end < part_end).then(|| (end - part_start) as isize),
                     step: slice.step,
-                }
-                .into(),
-            );
-        } else {
-            res.insert(
-                outer_start,
-                Slice {
-                    start: inner_start as isize,
-                    end: None,
-                    step: slice.step,
-                }
-                .into(),
-            );
-            res.insert(
-                outer_end,
-                Slice {
-                    start: 0,
-                    end: Some(inner_end as isize),
-                    step: slice.step,
-                }
-                .into(),
-            );
-            for i in outer_start + 1..outer_end {
-                res.insert(
-                    i,
-                    Slice {
-                        start: 0,
-                        end: None,
-                        step: slice.step,
-                    }
-                    .into(),
-                );
-            }
+                };
+                (i, selected.into())
+            })
         };
-        res
+        self.0.windows(2).enumerate().filter_map(split).collect()
     }
 
     fn split_indices(
@@ -430,22 +402,35 @@ impl VecVecIndex {
             })
             .unzip();
         let order: Vec<_> = orders.into_iter().flatten().collect();
-        if order.as_slice().windows(2).all(|w| w[1] - w[0] == 1) {
+        if order.windows(2).all(|w| w[1] == w[0] + 1) {
             (new_indices, None)
         } else {
             (new_indices, Some(order))
         }
     }
 
-    /// Sort and split the indices.
+    /// Split a selection by part.
+    ///
+    /// The second value is the requested position of each stacked row, if the order differs.
     pub fn split_select(
         &self,
         select: &SelectInfoElem,
     ) -> (HashMap<usize, SelectInfoElem>, Option<Vec<usize>>) {
-        match select {
-            SelectInfoElem::Slice(slice) => (self.split_slice(slice), None),
+        let (mut parts, mapping) = match select {
+            SelectInfoElem::Slice(slice) if slice.step > 0 => (self.split_slice(slice), None),
+            SelectInfoElem::Slice(slice) => {
+                let bounds = SliceBounds::new(slice, self.len());
+                let rows = (bounds.start..bounds.end.min(self.len())).rev();
+                let rows: Vec<_> = rows.step_by(slice.step.unsigned_abs()).collect();
+                self.split_indices(&rows)
+            }
             SelectInfoElem::Index(index) => self.split_indices(index.as_slice()),
+        };
+        if parts.is_empty() {
+            // Empty selection: the first part gives type and other axes.
+            parts.insert(0, SelectInfoElem::empty());
         }
+        (parts, mapping)
     }
 
     /// The total number of elements
@@ -587,6 +572,52 @@ mod tests {
             let i_slice = i.select(&slice);
             prop_assert_eq!(i_slice.len(), out_len);
             prop_assert_eq!(i_slice.len(), i_slice.into_vec().len());
+        });
+    }
+
+    /// Stacked parts give the requested selection.
+    #[test]
+    fn test_split_select() {
+        let input = proptest::collection::vec(0_usize..8, 1..7).prop_flat_map(|sizes| {
+            let n: usize = sizes.iter().sum();
+            let step = prop_oneof![-9_isize..0, 1_isize..10];
+            let slice = (0..=n, 0..=n, step).prop_map(|(start, end, step)| {
+                SelectInfoElem::from(Slice::new(start as isize, Some(end as isize), step))
+            });
+            (Just(sizes), prop_oneof![slice, select_strat(n)])
+        });
+        proptest!(ProptestConfig::with_cases(2000), |((sizes, select) in input)| {
+            let expected: Vec<usize> = match &select {
+                SelectInfoElem::Index(rows) => rows.to_vec(),
+                SelectInfoElem::Slice(slice) => {
+                    let rows = slice.start as usize..slice.end.unwrap() as usize;
+                    let step = slice.step.unsigned_abs();
+                    if slice.step > 0 {
+                        rows.step_by(step).collect()
+                    } else {
+                        rows.rev().step_by(step).collect()
+                    }
+                }
+            };
+
+            let index: VecVecIndex = sizes.iter().copied().collect();
+            let (parts, order) = index.split_select(&select);
+            // Columns come from a part, even for empty selections.
+            prop_assert!(!parts.is_empty());
+            let mut stacked = Vec::new();
+            for (i, size) in sizes.iter().enumerate() {
+                if let Some(part) = parts.get(&i) {
+                    let rows = SelectInfoElemBounds::new(part, *size).to_vec();
+                    prop_assert!(rows.iter().all(|x| x < size));
+                    stacked.extend(rows.into_iter().map(|x| index._inv_ix((i, x))));
+                }
+            }
+            prop_assert_eq!(stacked.len(), expected.len());
+            if let Some(order) = order {
+                let rows = stacked.clone();
+                order.into_iter().zip(rows).for_each(|(i, x)| stacked[i] = x);
+            }
+            prop_assert_eq!(stacked, expected);
         });
     }
 }

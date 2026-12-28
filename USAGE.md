@@ -44,6 +44,12 @@ let adata = AnnData::<Zarr>::open(Zarr::open("data.zarr")?)?;
 let adata = AnnData::<Zarr>::open(Zarr::open("s3://bucket/data.zarr")?)?;
 ```
 
+S3 settings come from environment variables:
+- `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`
+- `AWS_SKIP_SIGNATURE=true` for public buckets
+- `AWS_ENDPOINT_URL` for other providers, with `AWS_ALLOW_HTTP=true` if it is not HTTPS
+- `~/.aws` profiles are not read
+
 ---
 
 ## 3. Accessing Data

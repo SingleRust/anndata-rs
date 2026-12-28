@@ -1,19 +1,20 @@
 use crate::{
     DataFrameElem,
     backend::{Backend, DataContainer, GroupOp},
-    container::{Axis, AxisArrays, Dim, Slot},
+    container::{Axis, AxisArrays, Dim, Slot, is_placeholder},
     data::MAPPING_ENCODING,
 };
 
 use anyhow::Result;
 
 pub(crate) fn open_df<B: Backend>(root: &B::Store, name: &str) -> Result<DataFrameElem<B>> {
-    let df = if root.exists(name)? {
-        DataFrameElem::try_from(DataContainer::open(root, "obs")?)?
-    } else {
-        Slot::none()
-    };
-    Ok(df)
+    if root.exists(name)? {
+        let container = DataContainer::open(root, name)?;
+        if !is_placeholder(&container) {
+            return DataFrameElem::try_from(container);
+        }
+    }
+    Ok(Slot::none())
 }
 
 // Helper function to create a new observation matrix (obsm)

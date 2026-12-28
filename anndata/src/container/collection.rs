@@ -1,11 +1,11 @@
 use crate::{
     ElemCollectionOp,
-    backend::{AttributeOp, Backend, GroupOp},
+    backend::{AttributeOp, Backend, DataContainer, DataType, GroupOp, run_isolated},
     container::base::*,
     data::*,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use itertools::Itertools;
 use log::warn;
 use parking_lot::{Mutex, MutexGuard};
@@ -143,17 +143,15 @@ impl<B: Backend> ElemCollection<B> {
     pub fn new(container: B::Group) -> Result<Self> {
         use rayon::prelude::*;
         let keys = container.list()?;
-        let data: Result<HashMap<_, _>> = keys
-            .into_par_iter()
-            .map(|k| {
-                let v = crate::backend::DataContainer::open(&container, &k)?;
-                Ok((k, Elem::try_from(v)?))
-            })
-            .collect();
-        let collection = InnerElemCollection {
-            container,
-            data: data?,
-        };
+        let data = run_isolated(|| {
+            keys.into_par_iter()
+                .map(|k| {
+                    let v = crate::backend::DataContainer::open(&container, &k)?;
+                    Ok((k, Elem::try_from(v)?))
+                })
+                .collect::<Result<HashMap<_, _>>>()
+        })?;
+        let collection = InnerElemCollection { container, data };
         Ok(Self(Slot::new(collection)))
     }
 
@@ -340,6 +338,7 @@ impl<B: Backend> InnerAxisArrays<B> {
             }
         }
 
+        let is_data_frame = matches!(data, ArrayData::DataFrame(_));
         match self.get_mut(key) {
             None => {
                 let container = data.write(&self.container, key)?;
@@ -347,6 +346,55 @@ impl<B: Backend> InnerAxisArrays<B> {
                 self.insert(key.to_string(), elem);
             }
             Some(elem) => elem.inner().save(data)?,
+        }
+        self.write_placeholders(&shape)?;
+        if is_data_frame && let Some(names) = self.row_names()? {
+            self[key].inner().set_row_names(&names)?;
+        }
+        Ok(())
+    }
+
+    /// Which of `obs` and `var` name each axis.
+    fn parents(&self) -> &'static [&'static str] {
+        let path = self.container.path();
+        match path.file_name().and_then(|x| x.to_str()) {
+            Some("obsm" | "obsp") => &["obs"],
+            Some("varm" | "varp") => &["var"],
+            Some("layers") => &["obs", "var"],
+            _ => &[],
+        }
+    }
+
+    /// Call after adding an element, which may be the first with a known size.
+    fn write_placeholders(&self, shape: &Shape) -> Result<()> {
+        let store = self.container.store()?;
+        self.parents()
+            .iter()
+            .zip(shape.as_ref())
+            .try_for_each(|(name, n)| write_placeholder::<B>(&store, name, *n))
+    }
+
+    /// Row names for data frames, which Python requires to match.
+    /// Read from the file, as `obs` may be locked.
+    fn row_names(&self) -> Result<Option<DataFrameIndex>> {
+        let (Axis::Row, Some(parent)) = (self.axis, self.parents().first()) else {
+            return Ok(None);
+        };
+        let store = self.container.store()?;
+        if !store.exists(parent)? {
+            return Ok(None);
+        }
+        DataFrameIndex::read(&DataContainer::<B>::open(&store, parent)?).map(Some)
+    }
+
+    /// Call after names or order of `obs` or `var` changed.
+    pub(crate) fn update_row_names(&self) -> Result<()> {
+        let is_data_frame = |x: &ArrayElem<B>| x.inner().dtype() == DataType::DataFrame;
+        if self.values().any(is_data_frame)
+            && let Some(names) = self.row_names()?
+        {
+            self.values()
+                .try_for_each(|x| x.inner().set_row_names(&names))?;
         }
         Ok(())
     }
@@ -364,42 +412,23 @@ impl<B: Backend> InnerAxisArrays<B> {
         let elem = ArrayElem::try_from(elem)?;
 
         let shape = { elem.inner().shape().clone() };
-        match self.axis {
-            Axis::Row => {
-                if let Err(e) = self.dim1().try_set(shape[0]) {
-                    elem.clear()?;
-                    bail!(e)
-                } else {
-                    self.insert(key.to_string(), elem);
-                    Ok(())
-                }
-            }
-            Axis::RowColumn => {
-                if let Err(e) = self
-                    .dim1()
-                    .try_set(shape[0])
-                    .and(self.dim2.as_ref().unwrap().try_set(shape[1]))
-                {
-                    elem.clear()?;
-                    bail!(e)
-                } else {
-                    self.insert(key.to_string(), elem);
-                    Ok(())
-                }
-            }
-            Axis::Pairwise => {
-                if shape[0] != shape[1] {
-                    elem.clear()?;
-                    bail!("expecting a square array, but receive a {shape:?} array")
-                } else if let Err(e) = self.dim1().try_set(shape[0]) {
-                    elem.clear()?;
-                    bail!(e)
-                } else {
-                    self.insert(key.to_string(), elem);
-                    Ok(())
-                }
-            }
+        let is_accepted = match self.axis {
+            Axis::Row => self.dim1().try_set(shape[0]),
+            Axis::RowColumn => self
+                .dim1()
+                .try_set(shape[0])
+                .and(self.dim2().try_set(shape[1])),
+            Axis::Pairwise if shape[0] != shape[1] => Err(anyhow!(
+                "expecting a square array, but receive a {shape:?} array"
+            )),
+            Axis::Pairwise => self.dim1().try_set(shape[0]),
+        };
+        if let Err(e) = is_accepted {
+            elem.clear()?;
+            bail!(e)
         }
+        self.insert(key.to_string(), elem);
+        self.write_placeholders(&shape)
     }
 
     pub fn remove_data(&mut self, key: &str) -> Result<()> {
@@ -415,6 +444,7 @@ impl<B: Backend> InnerAxisArrays<B> {
                 }
                 self.values()
                     .try_for_each(|x| x.inner().subset_axis(0, selection[0]))?;
+                self.update_row_names()?;
 
                 // We use try_lock here to avoid deadlock in case dim1 is shared with other structures.
                 if let Some(mut lock) = self.dim1.as_ref().unwrap().try_lock() {
@@ -500,13 +530,14 @@ impl<B: Backend> AxisArrays<B> {
     ) -> Result<Self> {
         use rayon::prelude::*;
         let keys = group.list()?;
-        let data: HashMap<_, _> = keys
-            .into_par_iter()
-            .map(|k| {
-                let v = crate::backend::DataContainer::open(&group, &k).unwrap();
-                (k, ArrayElem::try_from(v).unwrap())
-            })
-            .collect();
+        let data: HashMap<_, _> = run_isolated(|| {
+            keys.into_par_iter()
+                .map(|k| {
+                    let v = crate::backend::DataContainer::open(&group, &k).unwrap();
+                    (k, ArrayElem::try_from(v).unwrap())
+                })
+                .collect()
+        });
 
         // Get shapes of arrays
         let shapes = data
@@ -551,6 +582,13 @@ impl<B: Backend> AxisArrays<B> {
             data,
         };
         Ok(Self(Slot::new(arrays)))
+    }
+
+    pub(crate) fn update_row_names(&self) -> Result<()> {
+        self.0
+            .lock()
+            .as_ref()
+            .map_or(Ok(()), |x| x.update_row_names())
     }
 
     pub fn clear(&self) -> Result<()> {

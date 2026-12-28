@@ -1,7 +1,6 @@
-"""Native anndata reference for loading an existing h5ad into memory.
+"""Load an h5ad into memory with Python anndata. Creates the file if missing.
 
-Counterpart of ``anndata-test-utils/tests/load_bench.rs``; both read the file
-named by ``ANNDATA_BENCH_FILE``. The file is generated if it does not exist.
+Rust version: ``anndata-test-utils/tests/load_bench.rs``.
 
     ANNDATA_BENCH_FILE=/tmp/x.h5ad uv run --package anndata-rs-benchmarks bench-load
 """
@@ -28,7 +27,7 @@ def make_file(path: Path) -> None:
     compression = os.environ.get("ANNDATA_BENCH_COMPRESSION") or None
 
     rng = np.random.default_rng(0)
-    # Expression-like: density varies per gene, values are log-normalised.
+    # Like expression data: density per gene, log-normalised.
     per_gene = np.clip(rng.gamma(1.0, density, cols), 0, 0.95)
     blocks = []
     for start in range(0, rows, 5_000):
@@ -38,7 +37,7 @@ def make_file(path: Path) -> None:
     x.data = np.log1p(rng.gamma(2.0, 1.0, x.nnz)).astype(np.float32)
     x.sort_indices()
     if os.environ.get("ANNDATA_BENCH_UNSORTED"):
-        # Swap the first two entries of the first row that has two.
+        # Swap the first two entries of a row.
         i = x.indptr[np.flatnonzero(np.diff(x.indptr) >= 2)[0]]
         x.indices[[i, i + 1]] = x.indices[[i + 1, i]]
 

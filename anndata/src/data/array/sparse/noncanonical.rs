@@ -13,7 +13,10 @@ use ndarray::{ArrayD, Ix1};
 use num::ToPrimitive;
 use sprs::{CsMatI, TriMatI};
 
-use super::DynSparseMatrix;
+use super::{
+    DynSparseMatrix,
+    sprs::{read_indices, read_indices_slice, write_indptr},
+};
 
 #[derive(Debug, Clone, PartialEq)]
 #[allow(dead_code)]
@@ -607,16 +610,15 @@ impl<N: BackendData, I: sprs::SpIndex + BackendData> Writable for CsrNonCanonica
             self.values.as_slice().into(),
             get_default_write_config(),
         )?;
-        group.new_array_dataset(
-            "indptr",
-            self.offsets.as_slice().into(),
-            get_default_write_config(),
-        )?;
-        group.new_array_dataset(
-            "indices",
-            self.indices.as_slice().into(),
-            get_default_write_config(),
-        )?;
+        write_indptr(&group, &self.offsets, I::DTYPE)?;
+        if I::DTYPE == ScalarType::U64 {
+            // scipy cannot use `u64`.
+            let indices: Vec<_> = self.indices.iter().map(|x| x.index() as i64).collect();
+            group.new_array_dataset("indices", indices.into(), get_default_write_config())?;
+        } else {
+            let indices = self.indices.as_slice();
+            group.new_array_dataset("indices", indices.into(), get_default_write_config())?;
+        }
         Ok(DataContainer::Group(group))
     }
 }
@@ -627,30 +629,22 @@ impl<N: BackendData, I: sprs::SpIndex + BackendData + num::FromPrimitive> Readab
     fn read<B: Backend>(container: &DataContainer<B>) -> Result<Self> {
         let group = container.as_group()?;
         let shape: Vec<u64> = group.get_attr("shape")?;
-        let (data, (indptr, indices)) = rayon::join(
-            || {
-                group
-                    .open_dataset("data")?
-                    .read_array::<N, Ix1>()
-                    .map(|x| x.into_raw_vec_and_offset().0)
-            },
-            || {
-                rayon::join(
-                    || {
-                        group
-                            .open_dataset("indptr")?
-                            .read_array::<u64, Ix1>()
-                            .map(|x| x.into_raw_vec_and_offset().0)
-                    },
-                    || {
-                        group
-                            .open_dataset("indices")?
-                            .read_array::<I, Ix1>()
-                            .map(|x| x.into_raw_vec_and_offset().0)
-                    },
-                )
-            },
-        );
+        let (data, (indptr, indices)) = run_isolated(|| {
+            rayon::join(
+                || {
+                    group
+                        .open_dataset("data")?
+                        .read_array::<N, Ix1>()
+                        .map(|x| x.into_raw_vec_and_offset().0)
+                },
+                || {
+                    rayon::join(
+                        || read_indices::<B, _, u64>(&group.open_dataset("indptr")?),
+                        || read_indices::<B, _, I>(&group.open_dataset("indices")?),
+                    )
+                },
+            )
+        });
 
         Ok(Self::from_csr_data(
             shape[0] as usize,
@@ -692,27 +686,21 @@ impl<N: BackendData, I: sprs::SpIndex + BackendData + num::FromPrimitive + num::
             } else {
                 SelectInfoElem::from(s.start..)
             };
-            let mut indptr: Vec<u64> = group
-                .open_dataset("indptr")?
-                .read_array_slice::<u64, _, Ix1>(&[indptr_slice])?
-                .into_raw_vec_and_offset()
-                .0;
+            let mut indptr: Vec<u64> =
+                read_indices_slice::<B, _, _, _>(&group.open_dataset("indptr")?, &[indptr_slice])?;
             let lo = indptr[0];
             let slice = SelectInfoElem::from(lo as usize..indptr[indptr.len() - 1] as usize);
-            let (data, indices) = rayon::join(
-                || {
-                    group
-                        .open_dataset("data")?
-                        .read_array_slice::<N, _, Ix1>(&[&slice])
-                        .map(|x| x.into_raw_vec_and_offset().0)
-                },
-                || {
-                    group
-                        .open_dataset("indices")?
-                        .read_array_slice::<I, _, Ix1>(&[&slice])
-                        .map(|x| x.into_raw_vec_and_offset().0)
-                },
-            );
+            let (data, indices) = run_isolated(|| {
+                rayon::join(
+                    || {
+                        group
+                            .open_dataset("data")?
+                            .read_array_slice::<N, _, Ix1>(&[&slice])
+                            .map(|x| x.into_raw_vec_and_offset().0)
+                    },
+                    || read_indices_slice::<B, _, I, _>(&group.open_dataset("indices")?, &[&slice]),
+                )
+            });
             indptr.iter_mut().for_each(|x| *x -= lo);
             Self::from_csr_data(
                 indptr.len() - 1,

@@ -1,9 +1,14 @@
 #[cfg(unix)]
 mod direct;
+#[cfg_attr(not(unix), allow(dead_code))]
+mod state;
 
 use anndata::{
     backend::*,
-    data::{DynArray, DynCowArray, DynScalar, SelectInfoBounds, SelectInfoElem, Shape},
+    data::{
+        DynArray, DynCowArray, DynScalar, SelectInfoBounds, SelectInfoElem, SelectInfoElemBounds,
+        Shape,
+    },
 };
 
 use anyhow::{Ok, Result, bail};
@@ -14,8 +19,12 @@ use hdf5::{
     types::{FloatSize, TypeDescriptor, VarLenUnicode},
 };
 use ndarray::{Array, ArrayD, ArrayView, CowArray, Dimension, IxDyn, SliceInfo};
-use std::ops::Deref;
+use std::collections::HashMap;
+use std::ops::{Deref, Range};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use state::{DatasetState, FileState};
 
 ///////////////////////////////////////////////////////////////////////////////
 // Type definitions
@@ -23,33 +32,80 @@ use std::path::{Path, PathBuf};
 
 pub struct H5;
 
-pub struct H5File(File);
+/// Derefs to [`hdf5::File`]. For writable files this turns off fast reads, as
+/// changes can go unnoticed. Same for [`H5Group`] and [`H5Dataset`].
+pub struct H5File {
+    file: File,
+    state: FileState,
+}
+
+impl H5File {
+    fn new(file: File) -> Self {
+        let state = FileState::of(&file);
+        Self { file, state }
+    }
+}
 
 impl Deref for H5File {
     type Target = File;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        self.state.expose();
+        &self.file
     }
 }
 
-pub struct H5Group(Group);
+pub struct H5Group {
+    group: Group,
+    state: FileState,
+    known: Mutex<KnownDatasets>,
+}
+
+/// Open datasets of a group by name, for reads in parts.
+#[derive(Default)]
+struct KnownDatasets {
+    /// Deletion count this is valid for.
+    deletions: u64,
+    by_name: HashMap<String, Arc<DatasetState>>,
+}
+
+impl H5Group {
+    fn new(group: Group, file: &FileState) -> Self {
+        Self {
+            state: file.follow(&group),
+            group,
+            known: Mutex::default(),
+        }
+    }
+}
 
 impl Deref for H5Group {
     type Target = Group;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        self.state.expose();
+        &self.group
     }
 }
 
-pub struct H5Dataset(Dataset);
+pub struct H5Dataset {
+    dataset: Dataset,
+    state: Arc<DatasetState>,
+}
+
+impl H5Dataset {
+    fn new(dataset: Dataset, file: &FileState) -> Self {
+        let state = file.dataset(&dataset);
+        Self { dataset, state }
+    }
+}
 
 impl Deref for H5Dataset {
     type Target = Dataset;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        self.state.file().expose();
+        &self.dataset
     }
 }
 
@@ -65,27 +121,44 @@ impl Backend for H5 {
     type Dataset = H5Dataset;
 
     fn new<P: AsRef<Path>>(path: P) -> Result<Self::Store> {
-        Ok(H5File(File::create(path)?))
+        let file = H5File::new(File::create(path)?);
+        // Flush empty files too.
+        drop(file.state.change());
+        Ok(file)
     }
 
     /// Opens a file as read-only, file must exist.
     fn open<P: AsRef<Path>>(path: P) -> Result<Self::Store> {
-        Ok(File::open(path).map(H5File)?)
+        open(path.as_ref(), File::open(&path)?)
     }
 
     /// Opens a file as read/write, file must exist.
     fn open_rw<P: AsRef<Path>>(path: P) -> Result<Self::Store> {
-        Ok(File::open_rw(path).map(H5File)?)
+        open(path.as_ref(), File::open_rw(&path)?)
     }
+}
+
+fn open(path: &Path, file: File) -> Result<H5File> {
+    let file = H5File::new(file);
+    if file.state.is_unsaved_copy() {
+        // Closing the parent's file in a fork would write to it.
+        std::mem::forget(file);
+        bail!(
+            "cannot open {} in a forked process, because its parent has the file open for \
+             writing and may have unsaved changes. Close it before starting worker processes.",
+            path.display()
+        );
+    }
+    Ok(file)
 }
 
 impl StoreOp<H5> for H5File {
     fn filename(&self) -> PathBuf {
-        hdf5::Location::filename(self).into()
+        self.file.filename().into()
     }
 
     fn close(self) -> Result<()> {
-        Ok(self.0.close()?)
+        Ok(self.file.close()?)
     }
 }
 
@@ -95,20 +168,23 @@ fn list(group: &Group) -> Result<Vec<String>> {
     Ok(group.member_names()?)
 }
 
-fn create_group(group: &Group, name: &str) -> Result<H5Group> {
-    Ok(H5Group(group.create_group(name)?))
+fn create_group(group: &Group, state: &FileState, name: &str) -> Result<H5Group> {
+    let _change = state.change();
+    Ok(H5Group::new(group.create_group(name)?, state))
 }
 
-fn open_group(group: &Group, name: &str) -> Result<H5Group> {
-    Ok(H5Group(group.group(name)?))
+fn open_group(group: &Group, state: &FileState, name: &str) -> Result<H5Group> {
+    Ok(H5Group::new(group.group(name)?, state))
 }
 
 fn new_dataset<T: BackendData>(
     group: &Group,
+    state: &FileState,
     name: &str,
     shape: &Shape,
     config: WriteConfig,
 ) -> Result<H5Dataset> {
+    let _change = state.change();
     let dtype = T::DTYPE;
     let mut builder = match dtype {
         ScalarType::U8 => group.new_dataset::<u8>(),
@@ -149,22 +225,28 @@ fn new_dataset<T: BackendData>(
 
     let s: hdf5::Extents = hdf5::SimpleExtents::resizable(shape.as_ref()).into();
     let dataset = builder.shape(s).create(name)?;
-    Ok(H5Dataset(dataset))
+    Ok(H5Dataset::new(dataset, state))
 }
 
-fn open_dataset(group: &Group, name: &str) -> Result<H5Dataset> {
-    Ok(H5Dataset(group.dataset(name)?))
+fn open_dataset(group: &Group, state: &FileState, name: &str) -> Result<H5Dataset> {
+    Ok(H5Dataset::new(group.dataset(name)?, state))
 }
 
-fn delete(group: &Group, name: &str) -> Result<()> {
-    Ok(group.unlink(name)?)
+fn delete(group: &Group, state: &FileState, name: &str) -> Result<()> {
+    Ok(state.delete(|| group.unlink(name))?)
 }
 
 fn exists(group: &Group, name: &str) -> Result<bool> {
     Ok(group.link_exists(name))
 }
 
-fn create_scalar_data<D: BackendData>(group: &Group, name: &str, data: &D) -> Result<H5Dataset> {
+fn create_scalar_data<D: BackendData>(
+    group: &Group,
+    state: &FileState,
+    name: &str,
+    data: &D,
+) -> Result<H5Dataset> {
+    let _change = state.change();
     match data.as_dyn() {
         DynScalar::U8(x) => {
             let dataset = group.new_dataset::<u8>().create(name)?;
@@ -227,24 +309,78 @@ fn create_scalar_data<D: BackendData>(group: &Group, name: &str, data: &D) -> Re
             Ok(dataset)
         }
     }
-    .map(H5Dataset)
+    .map(|x| H5Dataset::new(x, state))
 }
 
-/// Read a whole numeric dataset, in parallel where possible.
 fn read_numeric<T: H5Type + bytemuck::Pod, D: Dimension>(
-    dataset: &Dataset,
+    from: &H5Dataset,
 ) -> hdf5::Result<Array<T, D>> {
+    let H5Dataset { dataset, .. } = from;
     #[cfg(unix)]
-    if let Some(arr) = direct::read(dataset) {
+    if let Some(arr) =
+        direct::read(dataset, &from.state).or_else(|| direct::read_large(dataset, Selection::All))
+    {
         return hdf5::Result::Ok(arr);
     }
     dataset.read::<T, D>()
 }
 
-/// Read a whole string dataset, bypassing `H5Dread` where possible.
-fn read_strings<D: Dimension>(dataset: &Dataset) -> hdf5::Result<Array<String, D>> {
+fn read_numeric_slice<T: H5Type + bytemuck::Pod, D: Dimension>(
+    from: &H5Dataset,
+    rows: Option<Range<usize>>,
+    select: Selection,
+    shape: &Shape,
+) -> Result<Array<T, D>> {
+    let H5Dataset { dataset, .. } = from;
     #[cfg(unix)]
-    if let Some(arr) = direct::read_strings(dataset) {
+    if let Some(arr) = rows
+        .and_then(|x| direct::read_rows(dataset, &from.state, x))
+        .or_else(|| direct::read_large(dataset, select.clone()))
+    {
+        return Ok(arr);
+    }
+    #[cfg(not(unix))]
+    let _ = rows;
+    read_slice(dataset, select, shape)
+}
+
+fn read_slice<T: H5Type, D: Dimension>(
+    dataset: &Dataset,
+    select: Selection,
+    shape: &Shape,
+) -> Result<Array<T, D>> {
+    if matches!(select, Selection::Points(_)) {
+        Ok(dataset
+            .read_slice_1d::<T, _>(select)?
+            .into_shape_with_order(shape.as_ref())?
+            .into_dimensionality::<D>()?)
+    } else {
+        Ok(dataset.read_slice::<T, _, D>(select)?)
+    }
+}
+
+/// The selected rows, if consecutive and complete.
+fn selected_rows<S: AsRef<SelectInfoElem>>(selection: &[S], shape: &Shape) -> Option<Range<usize>> {
+    let bounds = SelectInfoBounds::new(&selection, shape);
+    let (rows, rest) = bounds.as_ref().split_first()?;
+    let is_full = |(x, &n): (&SelectInfoElemBounds, &usize)| x.is_full(n);
+    match rows {
+        SelectInfoElemBounds::Slice(x)
+            if x.step == 1
+                && x.start <= x.end
+                && selection.len() == shape.ndim()
+                && rest.iter().zip(&shape.as_ref()[1..]).all(is_full) =>
+        {
+            Some(x.start..x.end)
+        }
+        _ => None,
+    }
+}
+
+fn read_strings<D: Dimension>(from: &H5Dataset) -> hdf5::Result<Array<String, D>> {
+    let H5Dataset { dataset, .. } = from;
+    #[cfg(unix)]
+    if let Some(arr) = direct::read_strings(dataset, &from.state) {
         return hdf5::Result::Ok(arr);
     }
     let arr = dataset.read::<VarLenUnicode, D>()?;
@@ -253,7 +389,7 @@ fn read_strings<D: Dimension>(dataset: &Dataset) -> hdf5::Result<Array<String, D
 
 impl DatasetOp<H5> for H5Dataset {
     fn dtype(&self) -> Result<ScalarType> {
-        let ty = match hdf5::Container::dtype(self)?.to_descriptor()? {
+        let ty = match self.dataset.dtype()?.to_descriptor()? {
             TypeDescriptor::Unsigned(U1) => ScalarType::U8,
             TypeDescriptor::Unsigned(U2) => ScalarType::U16,
             TypeDescriptor::Unsigned(U4) => ScalarType::U32,
@@ -273,28 +409,29 @@ impl DatasetOp<H5> for H5Dataset {
     }
 
     fn shape(&self) -> Shape {
-        hdf5::Container::shape(self).into()
+        self.dataset.shape().into()
     }
 
     fn reshape(&mut self, shape: &Shape) -> Result<()> {
-        Ok(Dataset::resize(self, shape.as_ref())?)
+        let _change = self.state.change();
+        Ok(self.dataset.resize(shape.as_ref())?)
     }
 
     fn read_scalar<T: BackendData>(&self) -> Result<T> {
         let val = match T::DTYPE {
-            ScalarType::Bool => self.deref().read_scalar::<bool>()?.as_dyn(),
-            ScalarType::U8 => self.deref().read_scalar::<u8>()?.as_dyn(),
-            ScalarType::U16 => self.deref().read_scalar::<u16>()?.as_dyn(),
-            ScalarType::U32 => self.deref().read_scalar::<u32>()?.as_dyn(),
-            ScalarType::U64 => self.deref().read_scalar::<u64>()?.as_dyn(),
-            ScalarType::I8 => self.deref().read_scalar::<i8>()?.as_dyn(),
-            ScalarType::I16 => self.deref().read_scalar::<i16>()?.as_dyn(),
-            ScalarType::I32 => self.deref().read_scalar::<i32>()?.as_dyn(),
-            ScalarType::I64 => self.deref().read_scalar::<i64>()?.as_dyn(),
-            ScalarType::F32 => self.deref().read_scalar::<f32>()?.as_dyn(),
-            ScalarType::F64 => self.deref().read_scalar::<f64>()?.as_dyn(),
+            ScalarType::Bool => self.dataset.read_scalar::<bool>()?.as_dyn(),
+            ScalarType::U8 => self.dataset.read_scalar::<u8>()?.as_dyn(),
+            ScalarType::U16 => self.dataset.read_scalar::<u16>()?.as_dyn(),
+            ScalarType::U32 => self.dataset.read_scalar::<u32>()?.as_dyn(),
+            ScalarType::U64 => self.dataset.read_scalar::<u64>()?.as_dyn(),
+            ScalarType::I8 => self.dataset.read_scalar::<i8>()?.as_dyn(),
+            ScalarType::I16 => self.dataset.read_scalar::<i16>()?.as_dyn(),
+            ScalarType::I32 => self.dataset.read_scalar::<i32>()?.as_dyn(),
+            ScalarType::I64 => self.dataset.read_scalar::<i64>()?.as_dyn(),
+            ScalarType::F32 => self.dataset.read_scalar::<f32>()?.as_dyn(),
+            ScalarType::F64 => self.dataset.read_scalar::<f64>()?.as_dyn(),
             ScalarType::String => {
-                let s = self.deref().read_scalar::<VarLenUnicode>()?;
+                let s = self.dataset.read_scalar::<VarLenUnicode>()?;
                 s.to_string().as_dyn()
             }
         };
@@ -326,7 +463,7 @@ impl DatasetOp<H5> for H5Dataset {
             ScalarType::F32 => read_typed!(f32),
             ScalarType::F64 => read_typed!(f64),
             ScalarType::Bool => {
-                let arr: DynArray = self.deref().read::<bool, D>()?.into_dyn().into();
+                let arr: DynArray = self.dataset.read::<bool, D>()?.into_dyn().into();
                 T::from_dyn_arr(arr)?
                     .into_dimensionality::<D>()
                     .map_err(Into::into)
@@ -352,7 +489,7 @@ impl DatasetOp<H5> for H5Dataset {
             ScalarType::U64 => Ok(read_numeric::<u64, IxDyn>(self)?.into()),
             ScalarType::F32 => Ok(read_numeric::<f32, IxDyn>(self)?.into()),
             ScalarType::F64 => Ok(read_numeric::<f64, IxDyn>(self)?.into()),
-            ScalarType::Bool => Ok(self.deref().read::<bool, IxDyn>()?.into()),
+            ScalarType::Bool => Ok(self.dataset.read::<bool, IxDyn>()?.into()),
             ScalarType::String => Ok(read_strings::<IxDyn>(self)?.into()),
         }
     }
@@ -363,18 +500,12 @@ impl DatasetOp<H5> for H5Dataset {
         S: AsRef<SelectInfoElem>,
         D: Dimension,
     {
+        let rows = selected_rows(selection, &self.shape());
         let (select, shape) = into_selection(selection, self.shape());
 
         macro_rules! read_slice_typed {
             ($ty:ty) => {{
-                let arr = if matches!(select, Selection::Points(_)) {
-                    let slice_1d = hdf5::Container::read_slice_1d::<$ty, _>(self, select)?;
-                    slice_1d
-                        .into_shape_with_order(shape.as_ref())?
-                        .into_dimensionality::<D>()?
-                } else {
-                    hdf5::Container::read_slice::<$ty, _, D>(self, select)?
-                };
+                let arr = read_numeric_slice::<$ty, D>(self, rows, select, &shape)?;
                 let arr: DynArray = arr.into_dyn().into();
                 T::from_dyn_arr(arr)?
                     .into_dimensionality::<D>()
@@ -393,16 +524,16 @@ impl DatasetOp<H5> for H5Dataset {
             ScalarType::U64 => read_slice_typed!(u64),
             ScalarType::F32 => read_slice_typed!(f32),
             ScalarType::F64 => read_slice_typed!(f64),
-            ScalarType::Bool => read_slice_typed!(bool),
+            ScalarType::Bool => {
+                let arr: DynArray = read_slice::<bool, D>(&self.dataset, select, &shape)?
+                    .into_dyn()
+                    .into();
+                T::from_dyn_arr(arr)?
+                    .into_dimensionality::<D>()
+                    .map_err(Into::into)
+            }
             ScalarType::String => {
-                let arr = if matches!(select, Selection::Points(_)) {
-                    let slice_1d = self.deref().read_slice_1d::<VarLenUnicode, _>(select)?;
-                    slice_1d
-                        .into_shape_with_order(shape.as_ref())?
-                        .into_dimensionality::<D>()?
-                } else {
-                    self.deref().read_slice::<VarLenUnicode, _, D>(select)?
-                };
+                let arr = read_slice::<VarLenUnicode, D>(&self.dataset, select, &shape)?;
                 let shape_d = arr.raw_dim();
                 let vec = arr.into_raw_vec_and_offset().0;
                 let strings: Vec<String> = vec.iter().map(|s| s.as_str().to_owned()).collect();
@@ -432,9 +563,10 @@ impl DatasetOp<H5> for H5Dataset {
             T: H5Type + Clone,
             S: AsRef<SelectInfoElem>,
         {
-            let (select, _) = into_selection(selection, container.shape());
+            let (select, _) = into_selection(selection, DatasetOp::shape(container));
+            let _change = container.state.change();
             container
-                .deref()
+                .dataset
                 .write_slice(&arr.as_standard_layout(), select)?;
             Ok(())
         }
@@ -461,12 +593,15 @@ impl DatasetOp<H5> for H5Dataset {
 
 // Generic `LocationOp` functions
 
-fn file(loc: &Location) -> Result<H5File> {
-    Ok(H5File(hdf5::Location::file(loc)?))
+fn file(loc: &Location, state: &FileState) -> Result<H5File> {
+    Ok(H5File {
+        file: loc.file()?,
+        state: state.clone(),
+    })
 }
 
 fn path(loc: &Location) -> PathBuf {
-    hdf5::Location::name(loc).into()
+    loc.name().into()
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -475,15 +610,15 @@ fn path(loc: &Location) -> PathBuf {
 
 impl GroupOp<H5> for H5File {
     fn list(&self) -> Result<Vec<String>> {
-        list(self)
+        list(&self.file)
     }
 
     fn new_group(&self, name: &str) -> Result<<H5 as Backend>::Group> {
-        create_group(self, name)
+        create_group(&self.file, &self.state, name)
     }
 
     fn open_group(&self, name: &str) -> Result<<H5 as Backend>::Group> {
-        open_group(self, name)
+        open_group(&self.file, &self.state, name)
     }
 
     fn new_empty_dataset<T: BackendData>(
@@ -492,19 +627,19 @@ impl GroupOp<H5> for H5File {
         shape: &Shape,
         config: WriteConfig,
     ) -> Result<<H5 as Backend>::Dataset> {
-        new_dataset::<T>(self, name, shape, config)
+        new_dataset::<T>(&self.file, &self.state, name, shape, config)
     }
 
     fn open_dataset(&self, name: &str) -> Result<<H5 as Backend>::Dataset> {
-        open_dataset(self, name)
+        open_dataset(&self.file, &self.state, name)
     }
 
     fn delete(&self, name: &str) -> Result<()> {
-        delete(self, name)
+        delete(&self.file, &self.state, name)
     }
 
     fn exists(&self, name: &str) -> Result<bool> {
-        exists(self, name)
+        exists(&self.file, name)
     }
 
     fn new_scalar_dataset<D: BackendData>(
@@ -512,21 +647,21 @@ impl GroupOp<H5> for H5File {
         name: &str,
         data: &D,
     ) -> Result<<H5 as Backend>::Dataset> {
-        create_scalar_data(self, name, data)
+        create_scalar_data(&self.file, &self.state, name, data)
     }
 }
 
 impl GroupOp<H5> for H5Group {
     fn list(&self) -> Result<Vec<String>> {
-        list(self)
+        list(&self.group)
     }
 
     fn new_group(&self, name: &str) -> Result<<H5 as Backend>::Group> {
-        create_group(self, name)
+        create_group(&self.group, &self.state, name)
     }
 
     fn open_group(&self, name: &str) -> Result<<H5 as Backend>::Group> {
-        open_group(self, name)
+        open_group(&self.group, &self.state, name)
     }
 
     fn new_empty_dataset<T: BackendData>(
@@ -535,19 +670,44 @@ impl GroupOp<H5> for H5Group {
         shape: &Shape,
         config: WriteConfig,
     ) -> Result<<H5 as Backend>::Dataset> {
-        new_dataset::<T>(self, name, shape, config)
+        new_dataset::<T>(&self.group, &self.state, name, shape, config)
     }
 
     fn open_dataset(&self, name: &str) -> Result<<H5 as Backend>::Dataset> {
-        open_dataset(self, name)
+        // Names may have changed.
+        let Some(deletions) = self.state.deletions() else {
+            return open_dataset(&self.group, &self.state, name);
+        };
+        let known = {
+            let mut known = self.known.lock().unwrap();
+            if known.deletions != deletions {
+                known.by_name.clear();
+                known.deletions = deletions;
+            }
+            known.by_name.get(name).cloned()
+        };
+        if let Some((state, dataset)) = known.as_ref().and_then(|x| Some((x, x.dataset()?))) {
+            let state = state.clone();
+            return Ok(H5Dataset { dataset, state });
+        }
+        let dataset = self.group.dataset(name)?;
+        let state = match known {
+            Some(state) if !self.state.is_writable() => state,
+            _ => self.state.dataset(&dataset),
+        };
+        let mut known = self.known.lock().unwrap();
+        if known.deletions == deletions {
+            known.by_name.insert(name.into(), state.clone());
+        }
+        Ok(H5Dataset { dataset, state })
     }
 
     fn delete(&self, name: &str) -> Result<()> {
-        delete(self, name)
+        delete(&self.group, &self.state, name)
     }
 
     fn exists(&self, name: &str) -> Result<bool> {
-        exists(self, name)
+        exists(&self.group, name)
     }
 
     fn new_scalar_dataset<D: BackendData>(
@@ -555,41 +715,42 @@ impl GroupOp<H5> for H5Group {
         name: &str,
         data: &D,
     ) -> Result<<H5 as Backend>::Dataset> {
-        create_scalar_data(self, name, data)
+        create_scalar_data(&self.group, &self.state, name, data)
     }
 }
 
 impl AttributeOp<H5> for H5Group {
     fn store(&self) -> Result<<H5 as Backend>::Store> {
-        file(self)
+        file(&self.group, &self.state)
     }
 
     fn path(&self) -> PathBuf {
-        path(self)
+        path(&self.group)
     }
 
     fn new_json_attr(&mut self, name: &str, value: &Value) -> Result<()> {
+        let _change = self.state.change();
         match value {
             Value::Null => Ok(()),
-            Value::Bool(b) => write_scalar_attr(self, name, *b),
+            Value::Bool(b) => write_scalar_attr(&self.group, name, *b),
             Value::Number(n) => n
                 .as_u64()
-                .map(|i| write_scalar_attr(self, name, i))
-                .or_else(|| n.as_i64().map(|i| write_scalar_attr(self, name, i)))
-                .or_else(|| n.as_f64().map(|i| write_scalar_attr(self, name, i)))
+                .map(|i| write_scalar_attr(&self.group, name, i))
+                .or_else(|| n.as_i64().map(|i| write_scalar_attr(&self.group, name, i)))
+                .or_else(|| n.as_f64().map(|i| write_scalar_attr(&self.group, name, i)))
                 .expect("number cannot be converted to u64, i64 or f64"),
-            Value::String(s) => write_scalar_attr(self, name, s.clone()),
+            Value::String(s) => write_scalar_attr(&self.group, name, s.clone()),
             Value::Array(_) => json_to_ndarray(value, |x| x.as_i64())?
-                .map(|x| write_array_attr(self, name, &x))
+                .map(|x| write_array_attr(&self.group, name, &x))
                 .or_else(|| {
                     json_to_ndarray(value, |x| x.as_f64())
                         .unwrap()
-                        .map(|x| write_array_attr(self, name, &x))
+                        .map(|x| write_array_attr(&self.group, name, &x))
                 })
                 .or_else(|| {
                     json_to_ndarray(value, |x| x.as_str().map(|s| s.to_string()))
                         .unwrap()
-                        .map(|x| write_array_attr(self, name, &x))
+                        .map(|x| write_array_attr(&self.group, name, &x))
                 })
                 .expect("array cannot be converted to i64, f64 or string"),
             Value::Object(_) => bail!("attributes of object type are not supported"),
@@ -597,45 +758,52 @@ impl AttributeOp<H5> for H5Group {
     }
 
     fn get_json_attr(&self, name: &str) -> Result<Value> {
-        if self.attr(name)?.is_scalar() {
-            read_scalar_attr(self, name)
+        if self.group.attr(name)?.is_scalar() {
+            read_scalar_attr(&self.group, name)
         } else {
-            read_array_attr(self, name)
+            read_array_attr(&self.group, name)
         }
     }
 }
 
 impl AttributeOp<H5> for H5Dataset {
     fn store(&self) -> Result<<H5 as Backend>::Store> {
-        file(self)
+        file(&self.dataset, self.state.file())
     }
 
     fn path(&self) -> PathBuf {
-        path(self)
+        path(&self.dataset)
     }
 
     fn new_json_attr(&mut self, name: &str, value: &Value) -> Result<()> {
+        let _change = self.state.file().change();
         match value {
             Value::Null => Ok(()),
-            Value::Bool(b) => write_scalar_attr(self, name, *b),
+            Value::Bool(b) => write_scalar_attr(&self.dataset, name, *b),
             Value::Number(n) => n
                 .as_u64()
-                .map(|i| write_scalar_attr(self, name, i))
-                .or_else(|| n.as_i64().map(|i| write_scalar_attr(self, name, i)))
-                .or_else(|| n.as_f64().map(|i| write_scalar_attr(self, name, i)))
+                .map(|i| write_scalar_attr(&self.dataset, name, i))
+                .or_else(|| {
+                    n.as_i64()
+                        .map(|i| write_scalar_attr(&self.dataset, name, i))
+                })
+                .or_else(|| {
+                    n.as_f64()
+                        .map(|i| write_scalar_attr(&self.dataset, name, i))
+                })
                 .expect("number cannot be converted to u64, i64 or f64"),
-            Value::String(s) => write_scalar_attr(self, name, s.clone()),
+            Value::String(s) => write_scalar_attr(&self.dataset, name, s.clone()),
             Value::Array(_) => json_to_ndarray(value, |x| x.as_i64())?
-                .map(|x| write_array_attr(self, name, &x))
+                .map(|x| write_array_attr(&self.dataset, name, &x))
                 .or_else(|| {
                     json_to_ndarray(value, |x| x.as_f64())
                         .unwrap()
-                        .map(|x| write_array_attr(self, name, &x))
+                        .map(|x| write_array_attr(&self.dataset, name, &x))
                 })
                 .or_else(|| {
                     json_to_ndarray(value, |x| x.as_str().map(|s| s.to_string()))
                         .unwrap()
-                        .map(|x| write_array_attr(self, name, &x))
+                        .map(|x| write_array_attr(&self.dataset, name, &x))
                 })
                 .expect("array cannot be converted to i64, f64 or string"),
             Value::Object(_) => bail!("attributes of object type are not supported"),
@@ -643,10 +811,10 @@ impl AttributeOp<H5> for H5Dataset {
     }
 
     fn get_json_attr(&self, name: &str) -> Result<Value> {
-        if self.attr(name)?.is_scalar() {
-            read_scalar_attr(self, name)
+        if self.dataset.attr(name)?.is_scalar() {
+            read_scalar_attr(&self.dataset, name)
         } else {
-            read_array_attr(self, name)
+            read_array_attr(&self.dataset, name)
         }
     }
 }
@@ -917,6 +1085,60 @@ mod tests {
             dataset.reshape(&[20, 50].as_slice().into())?;
             assert_eq!(arr, dataset.read_array::<i32, _>()?);
 
+            Ok(())
+        })
+    }
+
+    /// This crate must not expose HDF5 handles itself, which turns off fast reads.
+    #[cfg(unix)]
+    #[test]
+    fn test_handles_are_not_exposed() -> Result<()> {
+        with_tmp_path(|path| -> Result<()> {
+            let config = WriteConfig::default;
+            let numbers = Array1::from_iter(0..100_000);
+            let strings = numbers.map(|x| x.to_string());
+            let file = H5::new(&path)?;
+            let mut group = file.new_group("a")?;
+            group.new_attr("text", "x")?;
+            group.new_attr("number", 1)?;
+            group.get_attr::<String>("text")?;
+            let mut dataset = group.new_array_dataset("x", numbers.view().into(), config())?;
+            dataset.new_attr("list", vec![1, 2, 3])?;
+            dataset.get_json_attr("list")?;
+            dataset.reshape(&[90_000].as_slice().into())?;
+            dataset
+                .write_array_slice(numbers.view().into(), s![..].as_ref())
+                .unwrap_err();
+            dataset.write_array_slice(numbers.slice(ndarray::s![..9]).into(), s![..9].as_ref())?;
+            group.new_array_dataset("strings", strings.view().into(), config())?;
+            file.new_scalar_dataset("scalar", &1)?
+                .read_scalar::<i32>()?;
+            group.new_scalar_dataset("scalar", &"x".to_string())?;
+            for name in ["x", "strings", "scalar"] {
+                let dataset = group.open_dataset(name)?;
+                file.open_dataset(&dataset.path().to_string_lossy())?;
+                assert_eq!(dataset.store()?.filename(), file.filename());
+                dataset.shape();
+                dataset.dtype()?;
+                dataset.read_dyn_array()?;
+            }
+            file.new_group("b")?.new_group("c")?;
+            assert_eq!(
+                file.open_group("b")?.open_group("c")?.path(),
+                PathBuf::from("/b/c")
+            );
+            group.store()?.delete("b")?;
+            group.delete("strings")?;
+            assert!(!group.exists("strings")? && file.exists("a")?);
+            assert_eq!((group.list()?.len(), file.list()?.len()), (2, 2));
+
+            assert!(file.state.is_writable() && file.state.deletions().is_some());
+            for _ in 0..2 {
+                dataset.read_array_slice::<i32, _, Ix1>(s![10..20].as_ref())?;
+            }
+            assert!(group.open_dataset("x")?.state.dataset().is_some());
+            group.member_names()?;
+            assert!(file.state.deletions().is_none());
             Ok(())
         })
     }

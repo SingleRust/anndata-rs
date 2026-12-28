@@ -60,8 +60,7 @@ pub fn read<'py>(
     let adata = match backed {
         Some(m) => {
             let backend = get_backend(&filename, backend);
-            AnnData::new_from(filename, m, backend)
-                .unwrap()
+            AnnData::new_from(filename, m, backend)?
                 .into_pyobject(py)?
                 .into_any()
         }

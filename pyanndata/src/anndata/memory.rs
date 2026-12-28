@@ -583,7 +583,15 @@ impl<'py> AxisArraysOp for AxisArrays<'py> {
         }
         let d = PyArrayData::from(data).into_pyobject(py)?.into_any();
         let new_d = if isinstance_of_polars(&d)? {
-            d.call_method0("to_pandas")?
+            let df = d.call_method0("to_pandas")?;
+            // Python requires matching row names.
+            let names = if self.axis == 1 {
+                "var_names"
+            } else {
+                "obs_names"
+            };
+            df.setattr("index", self.adata.getattr(names)?)?;
+            df
         } else {
             d
         };

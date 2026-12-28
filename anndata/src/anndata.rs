@@ -2,12 +2,14 @@ mod dataset;
 pub(crate) mod elem_io;
 
 pub use dataset::{AnnDataSet, StackedAnnData};
-use elem_io::{new_mapping, open_layers, open_obsm, open_obsp, open_varm, open_varp};
+use elem_io::{new_mapping, open_df, open_layers, open_obsm, open_obsp, open_varm, open_varp};
 
 use crate::{
     ArrayElemOp, AxisArraysOp, ElemCollectionOp,
     backend::{Backend, DataContainer, GroupOp, StoreOp},
-    container::{ArrayElem, AxisArrays, DataFrameElem, Dim, ElemCollection, Slot},
+    container::{
+        ArrayElem, AxisArrays, DataFrameElem, Dim, DimLock, ElemCollection, Slot, write_placeholder,
+    },
     data::*,
     traits::AnnDataOp,
 };
@@ -138,49 +140,61 @@ impl<B: Backend> AnnData<B> {
         };
 
         // Read obs
-        let obs = if file.exists("obs")? {
-            let obs = DataFrameElem::try_from(DataContainer::open(&file, "obs")?)?;
+        let obs = open_df::<B>(&file, "obs")?;
+        if !obs.is_none() {
             n_obs.try_set(obs.inner().height())?;
-            obs
-        } else {
-            Slot::none()
-        };
+        }
 
         // Read var
-        let var = if file.exists("var")? {
-            let var = DataFrameElem::try_from(DataContainer::open(&file, "var")?)?;
+        let var = open_df::<B>(&file, "var")?;
+        if !var.is_none() {
             n_vars.try_set(var.inner().height())?;
-            var
-        } else {
-            Slot::none()
-        };
+        }
 
-        let obsm = match file.open_group("obsm").or(new_mapping(&file, "obsm")) {
+        let obsm = match file
+            .open_group("obsm")
+            .or_else(|_| new_mapping(&file, "obsm"))
+        {
             Ok(group) => open_obsm(group, Some(&n_obs))?,
             _ => AxisArrays::empty(),
         };
 
-        let obsp = match file.open_group("obsp").or(new_mapping(&file, "obsp")) {
+        let obsp = match file
+            .open_group("obsp")
+            .or_else(|_| new_mapping(&file, "obsp"))
+        {
             Ok(group) => open_obsp(group, Some(&n_obs))?,
             _ => AxisArrays::empty(),
         };
 
-        let varm = match file.open_group("varm").or(new_mapping(&file, "varm")) {
+        let varm = match file
+            .open_group("varm")
+            .or_else(|_| new_mapping(&file, "varm"))
+        {
             Ok(group) => open_varm(group, Some(&n_vars))?,
             _ => AxisArrays::empty(),
         };
 
-        let varp = match file.open_group("varp").or(new_mapping(&file, "varp")) {
+        let varp = match file
+            .open_group("varp")
+            .or_else(|_| new_mapping(&file, "varp"))
+        {
             Ok(group) => open_varp(group, Some(&n_vars))?,
             _ => AxisArrays::empty(),
         };
 
-        let uns = match file.open_group("uns").or(new_mapping(&file, "uns")) {
+        let uns = match file
+            .open_group("uns")
+            .or_else(|_| new_mapping(&file, "uns"))
+        {
             Ok(group) => ElemCollection::new(group)?,
             _ => ElemCollection::empty(),
         };
 
-        let layers = match file.open_group("layers").or(new_mapping(&file, "layers")) {
+        let layers = match file
+            .open_group("layers")
+            .or_else(|_| new_mapping(&file, "layers"))
+        {
             Ok(group) => open_layers(group, Some(&n_obs), Some(&n_vars))?,
             _ => AxisArrays::empty(),
         };
@@ -204,6 +218,8 @@ impl<B: Backend> AnnData<B> {
     /// Create a new AnnData file.
     pub fn new<P: AsRef<Path>>(filename: P) -> Result<Self> {
         let file = B::new(filename)?;
+        write_placeholder::<B>(&file, "obs", 0)?;
+        write_placeholder::<B>(&file, "var", 0)?;
         let n_obs = Dim::empty();
         let n_vars = Dim::empty();
         Ok(Self {
@@ -383,6 +399,10 @@ impl<B: Backend> AnnData<B> {
         );
         let obs_ix = &slice[0];
         let var_ix = &slice[1];
+        let new_len = |ix: &SelectInfoElem, dim: &DimLock| match dim.is_empty() {
+            true => 0,
+            false => SelectInfoElemBounds::new(ix, dim.get()).len(),
+        };
 
         self.x
             .lock()
@@ -390,11 +410,11 @@ impl<B: Backend> AnnData<B> {
             .map(|x| x.subset(slice))
             .transpose()?;
 
-        self.obs
-            .lock()
-            .as_mut()
-            .map(|x| x.subset_axis(0, obs_ix))
-            .transpose()?;
+        // Names first: tables in `obsm` copy them.
+        match self.obs.lock().as_mut() {
+            Some(x) => x.subset_axis(0, obs_ix)?,
+            None => write_placeholder::<B>(&self.file, "obs", new_len(obs_ix, &obs_lock))?,
+        }
         self.obsm
             .lock()
             .as_mut()
@@ -406,11 +426,10 @@ impl<B: Backend> AnnData<B> {
             .map(|obsp| obsp.subset(&[obs_ix]))
             .transpose()?;
 
-        self.var
-            .lock()
-            .as_mut()
-            .map(|x| x.subset_axis(0, var_ix))
-            .transpose()?;
+        match self.var.lock().as_mut() {
+            Some(x) => x.subset_axis(0, var_ix)?,
+            None => write_placeholder::<B>(&self.file, "var", new_len(var_ix, &vars_lock))?,
+        }
         self.varm
             .lock()
             .as_mut()
@@ -429,10 +448,10 @@ impl<B: Backend> AnnData<B> {
             .transpose()?;
 
         if !obs_lock.is_empty() {
-            obs_lock.set(SelectInfoElemBounds::new(obs_ix, obs_lock.get()).len());
+            obs_lock.set(new_len(obs_ix, &obs_lock));
         }
         if !vars_lock.is_empty() {
-            vars_lock.set(SelectInfoElemBounds::new(var_ix, vars_lock.get()).len());
+            vars_lock.set(new_len(var_ix, &vars_lock));
         }
 
         Ok(())

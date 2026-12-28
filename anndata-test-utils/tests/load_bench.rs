@@ -1,8 +1,6 @@
-//! Manual benchmark for loading an existing `.h5ad` fully into memory.
+//! Manual benchmark: load an `.h5ad` written by Python into memory.
 //!
-//! Unlike `io_bench`, this reads a file written by Python `anndata`, so both
-//! sides load the same bytes. Create the file and get the reference numbers with
-//! `uv run --package anndata-rs-benchmarks bench-load`, then:
+//! - Create the file: `uv run --package anndata-rs-benchmarks bench-load`
 //! ```text
 //! ANNDATA_BENCH_FILE=/path/to/file.h5ad RAYON_NUM_THREADS=1 \
 //!   cargo test --release -p anndata-test-utils --test load_bench -- --ignored --nocapture

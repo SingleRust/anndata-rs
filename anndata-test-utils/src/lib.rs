@@ -420,8 +420,7 @@ pub fn test_corrupt_sparse_full_read<B: Backend>() {
     });
 }
 
-/// Unsorted indices are not an error when reading as `ArrayData`: the matrix
-/// loads as non-canonical, with every entry kept in its on-disk order.
+/// Unsorted indices load as non-canonical, in file order.
 pub fn test_unsorted_csr_loads_as_noncanonical<B: Backend>() {
     let fixture = SparseFixture {
         encoding_type: "csr_matrix",

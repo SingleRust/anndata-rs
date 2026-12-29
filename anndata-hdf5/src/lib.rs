@@ -3,9 +3,7 @@ mod compress;
 mod direct;
 mod draft;
 #[cfg(unix)]
-mod repair;
-#[cfg(unix)]
-mod reserve;
+mod journal;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod state;
 mod text;
@@ -63,12 +61,6 @@ impl H5File {
     }
 }
 
-impl Drop for H5File {
-    fn drop(&mut self) {
-        self.state.before_close(&self.file);
-    }
-}
-
 impl Deref for H5File {
     type Target = File;
 
@@ -99,12 +91,6 @@ impl H5Group {
             group,
             known: Mutex::default(),
         }
-    }
-}
-
-impl Drop for H5Group {
-    fn drop(&mut self) {
-        self.state.before_close(&self.group);
     }
 }
 
@@ -141,12 +127,6 @@ impl H5Dataset {
     }
 }
 
-impl Drop for H5Dataset {
-    fn drop(&mut self) {
-        self.state.file().before_close(&self.dataset);
-    }
-}
-
 impl Deref for H5Dataset {
     type Target = Dataset;
 
@@ -169,32 +149,34 @@ impl Backend for H5 {
     type Draft = H5Draft;
 
     fn new<P: AsRef<Path>>(path: P) -> Result<Self::Store> {
-        let file = H5File::new(File::create(path)?);
-        // Flush empty files too.
-        let change = file.state.change();
-        draft::make_room(&file.file, &file.state)?;
-        drop(change);
-        Ok(file)
+        let path = path.as_ref();
+        #[cfg(unix)]
+        let file = journal::open(path, &journal::Mode::Create)?;
+        #[cfg(not(unix))]
+        let file = File::create(path)?;
+        // Complete while it is empty too
+        file.flush()?;
+        Ok(H5File::new(file))
     }
 
     /// Opens a file as read-only, file must exist.
     fn open<P: AsRef<Path>>(path: P) -> Result<Self::Store> {
         let path = path.as_ref();
-        open(
-            path,
-            File::open(path).map_err(|x| draft::explain(path, false, x))?,
-        )
+        #[cfg(unix)]
+        let file = journal::open(path, &journal::Mode::Read)?;
+        #[cfg(not(unix))]
+        let file = File::open(path)?;
+        open(path, file)
     }
 
     /// Opens a file as read/write, file must exist.
     fn open_rw<P: AsRef<Path>>(path: P) -> Result<Self::Store> {
         let path = path.as_ref();
         #[cfg(unix)]
-        draft::repair_length(path)?;
-        open(
-            path,
-            File::open_rw(path).map_err(|x| draft::explain(path, true, x))?,
-        )
+        let file = journal::open(path, &journal::Mode::Write)?;
+        #[cfg(not(unix))]
+        let file = File::open_rw(path)?;
+        open(path, file)
     }
 
     fn check_replaceable(path: &Path) -> Result<()> {
@@ -223,10 +205,7 @@ impl StoreOp<H5> for H5File {
     }
 
     fn close(self) -> Result<()> {
-        self.state.before_close(&self.file);
-        let file = self.file.clone();
-        drop(self);
-        Ok(file.close()?)
+        Ok(self.file.close()?)
     }
 
     fn is_read_only(&self) -> bool {
@@ -235,9 +214,7 @@ impl StoreOp<H5> for H5File {
 
     fn new_draft(&self, only: Option<&str>) -> Result<H5Draft> {
         match only {
-            Some(old) if draft::has_room(&self.file, old) && draft::is_small(&self.file, old) => {
-                H5Draft::new_inside(self)
-            }
+            Some(old) if draft::is_inside(&self.file, old) => H5Draft::new_inside(self),
             _ => H5Draft::new(self),
         }
     }
@@ -331,7 +308,9 @@ fn open_dataset(group: &Group, state: &FileState, name: &str) -> Result<H5Datase
 
 fn delete(group: &Group, state: &FileState, name: &str) -> Result<()> {
     text::finish(group, state)?;
-    Ok(state.delete(|| group.unlink(name))?)
+    state.delete(|| group.unlink(name))?;
+    // Before the space is used again
+    Ok(group.file()?.flush()?)
 }
 
 fn exists(group: &Group, name: &str) -> Result<bool> {
@@ -675,7 +654,14 @@ impl DatasetOp<H5> for H5Dataset {
         text::finish_cut(self, shape.as_ref())?;
         self.state.file().reserve(&self.dataset, OBJECT_BYTES)?;
         let _change = self.state.change();
-        Ok(self.dataset.resize(shape.as_ref())?)
+        let is_cut = shape.as_ref().iter().zip(self.dataset.shape());
+        let is_cut = is_cut.into_iter().any(|(new, old)| *new < old);
+        self.dataset.resize(shape.as_ref())?;
+        if is_cut {
+            // Before the space is used again
+            self.dataset.file()?.flush()?;
+        }
+        Ok(())
     }
 
     fn overwrite_scalar<T: BackendData>(&self, value: &T) -> Result<bool> {

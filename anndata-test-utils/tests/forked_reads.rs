@@ -16,7 +16,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anndata::backend::StoreOp;
+use anndata::backend::{GroupOp, StoreOp};
 use anndata::data::SelectInfoElem;
 use anndata::{
     AnnData, AnnDataOp, AnnDataSet, ArrayData, AxisArraysOp, Backend, ElemCollectionOp, Selectable,
@@ -188,8 +188,8 @@ fn check_opening<B: Backend>(dir: &Path) {
     assert!(before == bytes(), "the file changed");
 }
 
-/// Only the parent may write unsaved changes.
-fn check_unsaved_changes(path: &Path) {
+/// Only the parent may write to a changed file.
+fn check_changed_file(path: &Path) {
     let part = |data: ArrayData| data.try_select(&block()).unwrap();
     let bytes = || std::fs::read(path).unwrap();
     create::<H5>(path);
@@ -212,19 +212,26 @@ fn check_unsaved_changes(path: &Path) {
         // Locations are cached from here on.
         assert!(read(&adata) == expected);
     }
-    let before = bytes();
     adata.close().unwrap();
-    // The first bytes change always
-    assert!(before[96..] != bytes()[96..], "nothing was unsaved");
 
     let read_new = || read(&AnnData::<H5>::open(H5::open(path).unwrap()).unwrap()) == expected;
     in_fork("saved", read_new);
     assert!(read_new());
 
-    let path = path.with_extension("empty");
+    let path = path.with_extension("unsaved");
+    let bytes = || std::fs::read(&path).unwrap();
     let file = H5::new(&path).unwrap();
-    in_fork("created", || H5::open(&path).is_err());
+    file.new_group("group").unwrap();
+    let before = bytes();
+    in_fork("unsaved", || {
+        let is_same = file.exists("group").unwrap() && H5::open(&path).is_err();
+        StoreOp::close(file.clone()).unwrap();
+        is_same
+    });
+    assert!(before == bytes(), "the file changed");
     StoreOp::close(file).unwrap();
+    assert!(before != bytes(), "nothing was unsaved");
+    assert!(H5::open(&path).unwrap().exists("group").unwrap());
 }
 
 #[test]
@@ -237,5 +244,5 @@ fn reads_in_a_forked_process() {
     };
     check_opening::<H5>(&new_dir("hdf5"));
     check_opening::<Zarr>(&new_dir("zarr"));
-    check_unsaved_changes(&dir.path().join("unsaved"));
+    check_changed_file(&dir.path().join("changed"));
 }

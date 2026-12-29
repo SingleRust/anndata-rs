@@ -13,10 +13,7 @@ use hdf5::{Dataset, Location, LocationToken};
 use crate::text::Text;
 
 #[cfg(unix)]
-use crate::{
-    direct::Found,
-    reserve::{Reserved, reserve},
-};
+use crate::{direct::Found, journal};
 
 /// By id.
 static WRITABLE: Mutex<Vec<(u64, Weak<WritableFile>)>> = Mutex::new(Vec::new());
@@ -44,9 +41,6 @@ struct WritableFile {
     commits: Mutex<()>,
     /// For drafts: what was not written to its dataset yet.
     postponed: OnceLock<Mutex<Vec<Text>>>,
-    /// Dropped after the last handle.
-    #[cfg(unix)]
-    reserved: Mutex<Option<Reserved>>,
 }
 
 /// Shared by all writable handles to a dataset.
@@ -127,7 +121,7 @@ impl<'a> Snapshot<'a> {
         self.count
     }
 
-    /// Write what HDF5 only has in memory.
+    /// Write what is only in memory.
     pub(crate) fn flush(&self, dataset: &Dataset) -> Option<()> {
         if self.changes.is_none() {
             // Changes to this would go unnoticed.
@@ -136,6 +130,10 @@ impl<'a> Snapshot<'a> {
         let _guard = hdf5_sys::LOCK.lock();
         // SAFETY: open dataset.
         let status = unsafe { hdf5_sys::h5d::H5Dflush(dataset.id()) };
+        #[cfg(unix)]
+        if journal::has_unwritten(dataset) {
+            dataset.file().and_then(|x| x.flush()).ok()?;
+        }
         (status >= 0).then_some(())
     }
 }
@@ -258,51 +256,13 @@ impl FileState {
     }
 
     /// Call before adding `bytes` to the file. After an error nothing may be written.
-    #[cfg(unix)]
     pub(crate) fn reserve(&self, location: &Location, bytes: u64) -> anyhow::Result<()> {
-        match &self.writable {
-            Some(file) => reserve(&mut lock(&file.reserved), location, bytes),
-            None => Ok(()),
+        #[cfg(unix)]
+        if self.is_writable() {
+            return journal::reserve(location, bytes);
         }
-    }
-
-    #[cfg(not(unix))]
-    #[expect(clippy::unnecessary_wraps, reason = "same as on unix")]
-    pub(crate) fn reserve(&self, _: &Location, _: u64) -> anyhow::Result<()> {
+        let _ = (location, bytes);
         Ok(())
-    }
-
-    /// Call before HDF5 writes metadata: it writes the new size of the file before the file
-    /// has that size. Killed in between, the file would be unreadable.
-    #[cfg(unix)]
-    pub(crate) fn extend(&self, location: &Location) {
-        if let Some(file) = &self.writable
-            && let Some(reserved) = &*lock(&file.reserved)
-        {
-            reserved.extend(location);
-        }
-    }
-
-    #[cfg(not(unix))]
-    pub(crate) fn extend(&self, _: &Location) {}
-
-    /// Call before closing a handle. With the last one HDF5 closes the file, so this writes
-    /// all changes in a safe order before.
-    pub(crate) fn before_close(&self, location: &Location) {
-        if let Some(file) = &self.writable
-            && Arc::strong_count(file) == 1
-            && file.process == std::process::id()
-            && file.changes.started.load(SeqCst) > 0
-        {
-            self.extend(location);
-            // Closing the file tries again and reports errors
-            if location.file().and_then(|x| x.flush()).is_ok() {
-                #[cfg(unix)]
-                if let Some(reserved) = &*lock(&file.reserved) {
-                    reserved.trim(location);
-                }
-            }
-        }
     }
 
     /// Only one commit at a time.

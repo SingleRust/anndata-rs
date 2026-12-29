@@ -30,7 +30,10 @@ use libdeflater::Decompressor;
 use ndarray::{Array, Dimension, IxDyn};
 use rayon::prelude::*;
 
-use crate::state::{DatasetState, Snapshot};
+use crate::{
+    journal,
+    state::{DatasetState, Snapshot},
+};
 
 /// Smaller datasets are faster with `H5Dread`.
 const MIN_BYTES: usize = 64 * 1024;
@@ -453,7 +456,9 @@ impl Source {
 
         let file = dataset.file().ok()?;
         let access = file.access_plist().ok()?;
-        if file.userblock() != 0 || !matches!(access.get_driver().ok()?, FileDriver::Sec2) {
+        let has_descriptor =
+            || journal::is_used_for(&file) || matches!(access.get_driver(), Ok(FileDriver::Sec2));
+        if file.userblock() != 0 || !has_descriptor() {
             return None;
         }
         // Flushing a dataset skips the page buffer.

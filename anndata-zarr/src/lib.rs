@@ -652,7 +652,7 @@ impl DatasetOp<Zarr> for ZarrDataset {
             selection: &[S],
         ) -> Result<()>
         where
-            T: Element + 'static,
+            T: Element + Sync + 'static,
             S: AsRef<SelectInfoElem>,
         {
             let selection = SelectInfoBounds::new(&selection, &container.shape())?;
@@ -673,13 +673,13 @@ impl DatasetOp<Zarr> for ZarrDataset {
             if starts.len() == selection.ndim() {
                 container.cache.clear();
                 let arr = arr.as_standard_layout();
-                container.dataset.store_array_subset(
-                    &ArraySubset::new_with_start_shape(
-                        starts,
-                        arr.shape().iter().map(|x| *x as u64).collect(),
-                    )?,
-                    arr.as_slice().context("array is not contiguous")?,
+                let subset = ArraySubset::new_with_start_shape(
+                    starts,
+                    arr.shape().iter().map(|x| *x as u64).collect(),
                 )?;
+                let items = arr.as_slice().context("array is not contiguous")?;
+                // `zarrs` encodes the chunks using rayon
+                run_isolated(|| container.dataset.store_array_subset(&subset, items))?;
             } else {
                 bail!("writing to a non-contiguous selection is not supported yet");
             }

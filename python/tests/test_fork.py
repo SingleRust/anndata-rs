@@ -166,6 +166,25 @@ def test_write(tmp_path: Path) -> None:
     assert_same(in_workers(lambda: subset("worker")), expected)
 
 
+@pytest.mark.parametrize("ending", ["h5ad", "zarr"])
+def test_change(tmp_path: Path, ending: str) -> None:
+    """The threads that this process used before don't exist in workers."""
+
+    def change(name: str) -> list[Any]:
+        path = tmp_path / f"{name}_{multiprocessing.current_process().name}.{ending}"
+        dense = np.arange(N_OBS * 300.0).reshape(N_OBS, 300)
+        adata = AnnData(filename=path, X=dense, obsm=dict(old=dense[:, :2]))
+        adata.X = dense + 1
+        adata.obsm["old"] = dense
+        adata.obsm["new"] = dense[:, :50]
+        adata.close()
+        adata = read(path, backed="r")
+        return [adata.X[:], adata.obsm["old"][:], adata.obsm["new"][:]]
+
+    expected = change("parent")
+    assert_same(in_workers(lambda: change("worker")), expected)
+
+
 def test_unsaved_changes(tmp_path: Path) -> None:
     """Workers cannot open files with unsaved changes."""
     path = create(tmp_path / "data.h5ad")

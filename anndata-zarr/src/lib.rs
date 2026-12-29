@@ -281,7 +281,7 @@ impl StoreOp<Zarr> for ZarrStore {
         self.read_only
     }
 
-    fn new_draft(&self) -> Result<ZarrDraft> {
+    fn new_draft(&self, _only: Option<&str>) -> Result<ZarrDraft> {
         ZarrDraft::new(self)
     }
 

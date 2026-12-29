@@ -5,10 +5,12 @@
 //! - Unnoticed: the same process opens the file again with the `hdf5` crate.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst, fence};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use anndata::backend::ScalarType;
 use hdf5::{Dataset, Location, LocationToken};
+
+use crate::text::Text;
 
 #[cfg(unix)]
 use crate::{
@@ -36,8 +38,12 @@ struct WritableFile {
     /// Deletions, after which names can refer to something else.
     deletions: AtomicU64,
     datasets: Mutex<Vec<(LocationToken, Weak<DatasetState>)>>,
+    /// Whether data was written aside.
+    has_drafts: AtomicBool,
     /// Held during a commit.
     commits: Mutex<()>,
+    /// For drafts: what was not written to its dataset yet.
+    postponed: OnceLock<Mutex<Vec<Text>>>,
     /// Dropped after the last handle.
     #[cfg(unix)]
     reserved: Mutex<Option<Reserved>>,
@@ -222,6 +228,23 @@ impl FileState {
 
     pub(crate) fn is_unsaved_copy(&self) -> bool {
         self.writable.as_ref().is_some_and(|x| x.is_unsaved_copy())
+    }
+
+    pub(crate) fn is_first_draft(&self) -> bool {
+        let file = self.writable.as_ref();
+        file.is_some_and(|x| !x.has_drafts.swap(true, SeqCst))
+    }
+
+    /// Only for new files.
+    pub(crate) fn set_draft(&self) {
+        if let Some(file) = &self.writable {
+            let _ = file.postponed.set(Mutex::default());
+        }
+    }
+
+    /// `None`: not a draft.
+    pub(crate) fn postponed(&self) -> Option<MutexGuard<'_, Vec<Text>>> {
+        Some(lock(self.writable.as_ref()?.postponed.get()?))
     }
 
     /// Call before giving out an HDF5 handle. Takes no lock.

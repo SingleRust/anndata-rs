@@ -462,14 +462,14 @@ fn test_write_config_reaches_sparse_path() {
         })
     };
 
-    let compressed = file_size(Some(Compression::Zst(5)));
+    let compressed = file_size(Some(Compression::Zst(2)));
     let uncompressed = file_size(None);
 
     // Restore the default for any other test sharing this thread.
     set_default_write_config(WriteConfig::default());
     assert_eq!(
         get_default_write_config().compression,
-        Some(Compression::Zst(5))
+        Some(Compression::Zst(2))
     );
 
     assert!(

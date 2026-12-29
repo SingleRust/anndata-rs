@@ -76,7 +76,7 @@ pub struct WriteConfig {
 impl Default for WriteConfig {
     fn default() -> Self {
         Self {
-            compression: Some(Compression::Zst(5)),
+            compression: Some(Compression::Zst(2)),
             block_size: None,
         }
     }
@@ -211,12 +211,12 @@ pub trait StoreOp<B: Backend + ?Sized> {
         false
     }
 
-    /// Start to replace data.
+    /// Start to replace data. `only`: nothing else than the element at this path.
     ///
     /// # Errors
     ///
     /// Returns an error if there is no place to write to.
-    fn new_draft(&self) -> Result<B::Draft>;
+    fn new_draft(&self, only: Option<&str>) -> Result<B::Draft>;
 
     /// Whether drafts take no extra time, so that new data uses them too.
     fn commits_by_renaming(&self) -> bool {
@@ -451,6 +451,16 @@ pub trait DatasetOp<B: Backend + ?Sized> {
         T: BackendData,
         S: AsRef<SelectInfoElem>,
         D: Dimension;
+
+    /// Overwrite a single value where it is. Returns false if the type differs, or if the
+    /// file could be left with half of the new value.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the backend fails to write.
+    fn overwrite_scalar<T: BackendData>(&self, _value: &T) -> Result<bool> {
+        Ok(false)
+    }
 
     /// Read the part of the dataset given by `selection`.
     ///

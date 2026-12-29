@@ -62,4 +62,4 @@ def test_compression(tmp_path):
     data.close()
 
     ad.read_h5ad(filename)
-    anndata_rs.set_write_options({"compression": anndata_rs.Compression.zstd(5)})
+    anndata_rs.set_write_options({"compression": anndata_rs.Compression.zstd(2)})

@@ -234,7 +234,7 @@ mod tests {
             for name in ["a", "a/index", "a/old", "b"] {
                 store.new_group(name).unwrap();
             }
-            let draft = store.new_draft().unwrap();
+            let draft = store.new_draft(None).unwrap();
             for name in ["0", "0/new", "1", "1/new"] {
                 draft.group().new_group(name).unwrap();
             }

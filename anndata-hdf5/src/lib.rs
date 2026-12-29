@@ -1,3 +1,4 @@
+mod compress;
 #[cfg(unix)]
 mod direct;
 mod draft;
@@ -7,6 +8,7 @@ mod repair;
 mod reserve;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod state;
+mod text;
 
 use anndata::{
     backend::*,
@@ -17,10 +19,12 @@ use anndata::{
 };
 
 use anyhow::{Ok, Result, bail};
+use bytemuck::Pod;
 use hdf5::types::IntSize::{U1, U2, U4, U8};
 use hdf5::{
     File, Group, H5Type, Location, Selection,
     dataset::Dataset,
+    datatype::Datatype,
     types::{FloatSize, TypeDescriptor, VarLenUnicode},
 };
 use ndarray::{Array, ArrayD, ArrayView, Axis, CowArray, Dimension, IxDyn, SliceInfo};
@@ -29,6 +33,7 @@ use std::ops::{Deref, Range};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use compress::ChunkWriter;
 pub use draft::H5Draft;
 use state::{DatasetState, FileState};
 
@@ -228,8 +233,13 @@ impl StoreOp<H5> for H5File {
         self.file.is_read_only()
     }
 
-    fn new_draft(&self) -> Result<H5Draft> {
-        H5Draft::new(self)
+    fn new_draft(&self, only: Option<&str>) -> Result<H5Draft> {
+        match only {
+            Some(old) if draft::has_room(&self.file, old) && draft::is_small(&self.file, old) => {
+                H5Draft::new_inside(self)
+            }
+            _ => H5Draft::new(self),
+        }
     }
 }
 
@@ -320,6 +330,7 @@ fn open_dataset(group: &Group, state: &FileState, name: &str) -> Result<H5Datase
 }
 
 fn delete(group: &Group, state: &FileState, name: &str) -> Result<()> {
+    text::finish(group, state)?;
     Ok(state.delete(|| group.unlink(name))?)
 }
 
@@ -496,6 +507,108 @@ fn split_rows<T>(
     )
 }
 
+/// `more` counts bytes outside of the array.
+fn write_array_impl<T, S>(
+    container: &H5Dataset,
+    arr: &CowArray<'_, T, IxDyn>,
+    selection: &[S],
+    more: Option<fn(&T) -> usize>,
+) -> Result<()>
+where
+    T: H5Type + Clone,
+    S: AsRef<SelectInfoElem>,
+{
+    let bounds = SelectInfoBounds::new(&selection, &container.shape())?;
+    let Some(parts) = split_rows::<T>(container, &bounds) else {
+        return write_part(container, &arr.view(), selection, &bounds, more);
+    };
+    let mut selection: Vec<_> = selection.iter().map(|x| x.as_ref().clone()).collect();
+    let mut start = 0;
+    for rows in parts {
+        let end = start + rows.len();
+        selection[0] = rows.into();
+        let arr = arr.slice_axis(Axis(0), (start..end).into());
+        let bounds = SelectInfoBounds::new(&selection, &container.shape())?;
+        write_part(container, &arr, &selection, &bounds, more)?;
+        start = end;
+    }
+    Ok(())
+}
+
+fn write_part<T, S>(
+    container: &H5Dataset,
+    arr: &ArrayView<'_, T, IxDyn>,
+    selection: &[S],
+    bounds: &SelectInfoBounds,
+    more: Option<fn(&T) -> usize>,
+) -> Result<()>
+where
+    T: H5Type + Clone,
+    S: AsRef<SelectInfoElem>,
+{
+    // Small items can waste half of their space
+    let more = more.map_or(0, |f| arr.iter().map(|x| 2 * f(x) + 64).sum());
+    let bytes = written_bytes(&container.dataset, bounds, size_of::<T>()) + more as u64;
+    let state = &container.state;
+    state.file().reserve(&container.dataset, bytes)?;
+    let (select, _) = into_selection(selection, container.shape())?;
+    let _change = state.change();
+    container
+        .dataset
+        .write_slice(&arr.as_standard_layout(), select)?;
+    Ok(())
+}
+
+/// Compressed on all threads if possible.
+fn write_numeric<T, S>(
+    container: &H5Dataset,
+    arr: &CowArray<'_, T, IxDyn>,
+    selection: &[S],
+) -> Result<()>
+where
+    T: H5Type + Pod + Sync,
+    S: AsRef<SelectInfoElem>,
+{
+    let dataset = &container.dataset;
+    let shape = container.shape();
+    if let Some(writer) = ChunkWriter::new::<T>(dataset, arr.len() * size_of::<T>())
+        && let bounds = SelectInfoBounds::new(&selection, &shape)?
+        && let Some(rows) = selected_rows(&bounds, &shape)
+        && rows.len() == arr.len_of(Axis(0))
+        && arr.shape()[1..] == shape.as_ref()[1..]
+        && let whole = writer.whole_rows(&rows)
+        && !whole.is_empty()
+    {
+        let mut selection: Vec<_> = selection.iter().map(|x| x.as_ref().clone()).collect();
+        let get = |part: &Range<usize>| {
+            let part = part.start - rows.start..part.end - rows.start;
+            arr.slice_axis(Axis(0), part.into())
+        };
+        for part in [rows.start..whole.start, whole.end..rows.end] {
+            if !part.is_empty() {
+                let arr = get(&part).into();
+                selection[0] = part.into();
+                write_array_impl(container, &arr, &selection, None)?;
+            }
+        }
+        let state = &container.state;
+        for part in writer.parts(whole, size_of::<T>()) {
+            selection[0] = part.clone().into();
+            if !writer.is_new(&part) {
+                write_array_impl(container, &get(&part).into(), &selection, None)?;
+                continue;
+            }
+            let bounds = SelectInfoBounds::new(&selection, &shape)?;
+            let bytes = written_bytes(dataset, &bounds, size_of::<T>());
+            state.file().reserve(dataset, bytes)?;
+            let _change = state.change();
+            writer.write(&get(&part), part.start)?;
+        }
+        return Ok(());
+    }
+    write_array_impl(container, arr, selection, None)
+}
+
 /// The most that a write to these elements adds to the file.
 fn written_bytes(dataset: &Dataset, bounds: &SelectInfoBounds, item: usize) -> u64 {
     let shape = dataset.shape();
@@ -559,9 +672,43 @@ impl DatasetOp<H5> for H5Dataset {
     }
 
     fn reshape(&mut self, shape: &Shape) -> Result<()> {
+        text::finish_cut(self, shape.as_ref())?;
         self.state.file().reserve(&self.dataset, OBJECT_BYTES)?;
         let _change = self.state.change();
         Ok(self.dataset.resize(shape.as_ref())?)
+    }
+
+    fn overwrite_scalar<T: BackendData>(&self, value: &T) -> Result<bool> {
+        fn overwrite<T: H5Type>(container: &H5Dataset, value: &T) -> Result<bool> {
+            /// A write to one page of the system cannot be interrupted.
+            const PAGE: u64 = 1 << 12;
+            let dataset = &container.dataset;
+            let is_same = dataset.is_scalar()
+                && dataset.dtype()? == Datatype::from_type::<T>()?
+                && dataset
+                    .offset()
+                    .is_some_and(|x| x % PAGE + size_of::<T>() as u64 <= PAGE);
+            if is_same {
+                let _change = container.state.change();
+                dataset.write_scalar(value)?;
+            }
+            Ok(is_same)
+        }
+
+        match value.as_dyn() {
+            DynScalar::U8(x) => overwrite(self, &x),
+            DynScalar::U16(x) => overwrite(self, &x),
+            DynScalar::U32(x) => overwrite(self, &x),
+            DynScalar::U64(x) => overwrite(self, &x),
+            DynScalar::I8(x) => overwrite(self, &x),
+            DynScalar::I16(x) => overwrite(self, &x),
+            DynScalar::I32(x) => overwrite(self, &x),
+            DynScalar::I64(x) => overwrite(self, &x),
+            DynScalar::F32(x) => overwrite(self, &x),
+            DynScalar::F64(x) => overwrite(self, &x),
+            DynScalar::Bool(x) => overwrite(self, &x),
+            DynScalar::String(_) => Ok(false),
+        }
     }
 
     fn read_array_slice<T, S, D>(&self, selection: &[S]) -> Result<Array<T, D>>
@@ -575,6 +722,9 @@ impl DatasetOp<H5> for H5Dataset {
         // index and pick in memory, and read negative steps forwards and invert the axis.
         let shape = self.shape();
         let bounds = SelectInfoBounds::new(&selection, &shape)?;
+        if T::DTYPE == ScalarType::String {
+            text::finish(&self.dataset, self.state.file())?;
+        }
         if bounds.iter().any(|x| match x {
             SelectInfoElemBounds::Index(_) => true,
             SelectInfoElemBounds::Slice(s) => s.step < 0,
@@ -674,6 +824,9 @@ impl DatasetOp<H5> for H5Dataset {
 
     #[cfg(unix)]
     fn read_ranges_cast<T: BackendData>(&self, ranges: &[Range<usize>]) -> Result<Vec<T>> {
+        if T::DTYPE == ScalarType::String {
+            text::finish(&self.dataset, self.state.file())?;
+        }
         // Other types are converted in blocks
         if (ranges.len() > 1 || self.dtype()? == T::DTYPE)
             && self.shape().ndim() == 1
@@ -690,74 +843,19 @@ impl DatasetOp<H5> for H5Dataset {
         S: AsRef<SelectInfoElem>,
         D: Dimension,
     {
-        /// `more` counts bytes outside of the array.
-        fn write_array_impl<T, S>(
-            container: &H5Dataset,
-            arr: &CowArray<'_, T, IxDyn>,
-            selection: &[S],
-            more: Option<fn(&T) -> usize>,
-        ) -> Result<()>
-        where
-            T: H5Type + Clone,
-            S: AsRef<SelectInfoElem>,
-        {
-            let bounds = SelectInfoBounds::new(&selection, &container.shape())?;
-            let Some(parts) = split_rows::<T>(container, &bounds) else {
-                return write_part(container, &arr.view(), selection, &bounds, more);
-            };
-            let mut selection: Vec<_> = selection.iter().map(|x| x.as_ref().clone()).collect();
-            let mut start = 0;
-            for rows in parts {
-                let end = start + rows.len();
-                selection[0] = rows.into();
-                let arr = arr.slice_axis(Axis(0), (start..end).into());
-                let bounds = SelectInfoBounds::new(&selection, &container.shape())?;
-                write_part(container, &arr, &selection, &bounds, more)?;
-                start = end;
-            }
-            Ok(())
-        }
-
-        fn write_part<T, S>(
-            container: &H5Dataset,
-            arr: &ArrayView<'_, T, IxDyn>,
-            selection: &[S],
-            bounds: &SelectInfoBounds,
-            more: Option<fn(&T) -> usize>,
-        ) -> Result<()>
-        where
-            T: H5Type + Clone,
-            S: AsRef<SelectInfoElem>,
-        {
-            // Small items can waste half of their space
-            let more = more.map_or(0, |f| arr.iter().map(|x| 2 * f(x) + 64).sum());
-            let bytes = written_bytes(&container.dataset, bounds, size_of::<T>()) + more as u64;
-            let state = &container.state;
-            state.file().reserve(&container.dataset, bytes)?;
-            let (select, _) = into_selection(selection, container.shape())?;
-            let _change = state.change();
-            container
-                .dataset
-                .write_slice(&arr.as_standard_layout(), select)?;
-            Ok(())
-        }
-
         match BackendData::into_dyn_arr(data.into_dyn()) {
-            DynCowArray::U8(x) => write_array_impl(self, &x, selection, None),
-            DynCowArray::U16(x) => write_array_impl(self, &x, selection, None),
-            DynCowArray::U32(x) => write_array_impl(self, &x, selection, None),
-            DynCowArray::U64(x) => write_array_impl(self, &x, selection, None),
-            DynCowArray::I8(x) => write_array_impl(self, &x, selection, None),
-            DynCowArray::I16(x) => write_array_impl(self, &x, selection, None),
-            DynCowArray::I32(x) => write_array_impl(self, &x, selection, None),
-            DynCowArray::I64(x) => write_array_impl(self, &x, selection, None),
-            DynCowArray::F32(x) => write_array_impl(self, &x, selection, None),
-            DynCowArray::F64(x) => write_array_impl(self, &x, selection, None),
+            DynCowArray::U8(x) => write_numeric(self, &x, selection),
+            DynCowArray::U16(x) => write_numeric(self, &x, selection),
+            DynCowArray::U32(x) => write_numeric(self, &x, selection),
+            DynCowArray::U64(x) => write_numeric(self, &x, selection),
+            DynCowArray::I8(x) => write_numeric(self, &x, selection),
+            DynCowArray::I16(x) => write_numeric(self, &x, selection),
+            DynCowArray::I32(x) => write_numeric(self, &x, selection),
+            DynCowArray::I64(x) => write_numeric(self, &x, selection),
+            DynCowArray::F32(x) => write_numeric(self, &x, selection),
+            DynCowArray::F64(x) => write_numeric(self, &x, selection),
             DynCowArray::Bool(x) => write_array_impl(self, &x, selection, None),
-            DynCowArray::String(x) => {
-                let data = to_varlen_unicode(&x.view())?;
-                write_array_impl(self, &data.into(), selection, Some(VarLenUnicode::len))
-            }
+            DynCowArray::String(x) => text::write(self, &x.view(), selection),
         }
     }
 }

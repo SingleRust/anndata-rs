@@ -7,7 +7,9 @@ pub use array::*;
 pub use data_traits::*;
 pub use mapping::*;
 
-use crate::backend::{Backend, DataContainer, DataType, DatasetOp, GroupOp, ScalarType};
+use crate::backend::{
+    AttributeOp, Backend, DataContainer, DataType, DatasetOp, Draft, GroupOp, ScalarType,
+};
 
 use anyhow::{Ok, Result, bail};
 use ndarray::{Array, ArrayD, RemoveAxis};
@@ -209,5 +211,13 @@ impl Writable for Data {
             Data::Scalar(data) => data.write(location, name),
             Data::Mapping(data) => data.write(location, name),
         }
+    }
+
+    fn stage<B: Backend>(&self, draft: &mut Draft<B>, old: &DataContainer<B>) -> Result<()> {
+        if let Data::Scalar(data) = self {
+            return data.stage(draft, old);
+        }
+        let (group, name) = draft.replace(&old.path(), None)?;
+        self.write(group, &name).map(drop)
     }
 }

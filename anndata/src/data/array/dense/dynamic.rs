@@ -103,6 +103,23 @@ impl Writable for DynScalar {
     ) -> Result<DataContainer<B>> {
         crate::macros::dyn_map_fun!(self, DynScalar, write, location, name)
     }
+
+    fn stage<B: Backend>(&self, draft: &mut Draft<B>, old: &DataContainer<B>) -> Result<()> {
+        if let DataContainer::Dataset(dataset) = old
+            && old.encoding_type().is_ok_and(|x| x == self.data_type())
+        {
+            macro_rules! overwrite {
+                ($variant:ident, $value:ident) => {
+                    dataset.overwrite_scalar($value)?
+                };
+            }
+            if crate::macros::dyn_map!(self, DynScalar, overwrite) {
+                return Ok(());
+            }
+        }
+        let (group, name) = draft.replace(&old.path(), None)?;
+        self.write(group, &name).map(drop)
+    }
 }
 
 impl Readable for DynScalar {

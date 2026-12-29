@@ -3,8 +3,12 @@
 //!
 //! If the program is killed during a commit, the next one that opens the file finishes it:
 //! the draft has all new data, and [`MARK`] in the file has its name.
+//!
+//! What replaces a small element is written to the file itself, to a group without a link.
+//! Then the mark has the address of that group. This is faster, and only the space of the old
+//! element is lost.
 
-use super::{FileState, H5, H5File, H5Group, OBJECT_BYTES, delete, open_group};
+use super::{FileState, H5, H5File, H5Group, OBJECT_BYTES, delete, open_group, text};
 #[cfg(unix)]
 use crate::repair::WrongLength;
 use anndata::backend::{
@@ -12,15 +16,19 @@ use anndata::backend::{
     remove_abandoned, sibling,
 };
 use anyhow::{Context, Result, ensure};
-use hdf5::{File, Group, Location, from_id};
+use hdf5::{
+    File, Group, Location, from_id,
+    types::{TypeDescriptor, VarLenUnicode},
+};
 use hdf5_sys::{
     h5ac::{H5AC__CURR_CACHE_CONFIG_VERSION, H5AC_cache_config_t},
     h5c::{H5C_cache_decr_mode, H5C_cache_flash_incr_mode, H5C_cache_incr_mode},
     h5f::{H5Fget_mdc_config, H5Fset_mdc_config},
-    h5l::H5Lmove,
+    h5l::{H5Lcreate_hard, H5Lmove},
     h5o::{
-        H5O_NATIVE_INFO_HDR, H5O_hdr_info_t, H5O_native_info_t, H5Ocopy, H5Odecr_refcount,
-        H5Oflush, H5Oget_native_info, H5Oincr_refcount, H5Oopen,
+        H5O_INFO_BASIC, H5O_NATIVE_INFO_HDR, H5O_hdr_info_t, H5O_info2_t, H5O_native_info_t,
+        H5O_token_t, H5Ocopy, H5Odecr_refcount, H5Oflush, H5Oget_info3, H5Oget_native_info,
+        H5Oincr_refcount, H5Oopen, H5Oopen_by_token,
     },
     h5p::H5P_DEFAULT,
 };
@@ -33,13 +41,26 @@ use std::{
 
 /// Attribute of the root group during a commit. In the draft: its changes.
 const MARK: &str = "anndata-rs-unfinished-change";
+/// Start of a mark with a [`H5O_token_t`] and the changes.
+const INSIDE: u8 = 0;
+/// Elements up to this size are small.
+const SMALL_BYTES: u64 = 1 << 16;
+const SMALL_STRINGS: usize = 1 << 6;
+/// For a mark in the header of the root group.
+const ROOM: usize = 1 << 10;
+const MIN_ROOM: u64 = ROOM as u64 / 4;
 
 pub struct H5Draft {
     // Closed before the file is deleted
     group: H5Group,
+    /// `None`: the group is in the target.
+    side: Option<SideFile>,
+    target: H5File,
+}
+
+struct SideFile {
     file: H5File,
     path: Remove,
-    target: H5File,
 }
 
 /// Deletes the file on drop.
@@ -59,6 +80,7 @@ impl Drop for Remove {
 impl H5Draft {
     pub(super) fn new(target: &H5File) -> Result<Self> {
         let path = PathBuf::from(target.file.filename());
+        target.state.is_first_draft();
         remove_abandoned(&path);
         let path = sibling(&path, &new_draft_name());
         debug_assert!(!is_abandoned(&path.to_string_lossy()));
@@ -77,13 +99,57 @@ impl H5Draft {
             is_needed: false,
         };
         let file = H5File::new(file);
+        file.state.set_draft();
         Ok(Self {
             group: open_group(&file.file, &file.state, "/")?,
-            file,
-            path,
+            side: Some(SideFile { file, path }),
             target: target.clone(),
         })
     }
+
+    pub(super) fn new_inside(target: &H5File) -> Result<Self> {
+        let state = &target.state;
+        if state.is_first_draft() {
+            remove_abandoned(&PathBuf::from(target.file.filename()));
+        }
+        state.reserve(&target.file, OBJECT_BYTES)?;
+        let _change = state.change();
+        let group = hidden_group(&target.file)?;
+        Ok(Self {
+            group: H5Group::new(group, state),
+            side: None,
+            target: target.clone(),
+        })
+    }
+}
+
+/// Whether the root group has space for a mark. HDF5 would have to write its header to two
+/// places, and only a side file helps to repair that.
+pub(super) fn has_room(file: &File, path: &str) -> bool {
+    // JSON can write one byte as six
+    let needed = MIN_ROOM.max(6 * path.len() as u64 + MIN_ROOM / 2);
+    free_space(file).is_ok_and(|x| x >= needed)
+}
+
+/// Whether little is lost if the space of this dataset is not used again.
+pub(super) fn is_small(file: &File, path: &str) -> bool {
+    let bytes = || -> Result<u64> {
+        let dataset = file.dataset(path)?;
+        let stored = dataset.storage_size();
+        let dtype = dataset.dtype()?.to_descriptor()?;
+        let is_text = matches!(
+            dtype,
+            TypeDescriptor::VarLenUnicode | TypeDescriptor::VarLenAscii
+        );
+        if !is_text {
+            return Ok(stored);
+        }
+        ensure!(dataset.size() <= SMALL_STRINGS, "many strings");
+        // `H5Dvlen_get_buf_size` crashes if there is only one
+        let strings = dataset.read_raw::<VarLenUnicode>()?;
+        Ok(stored + strings.iter().map(|x| x.len() as u64).sum::<u64>())
+    };
+    bytes().is_ok_and(|x| x <= SMALL_BYTES)
 }
 
 impl DraftOp<H5> for H5Draft {
@@ -91,20 +157,28 @@ impl DraftOp<H5> for H5Draft {
         &self.group
     }
 
-    fn commit(mut self, changes: &[Replacement]) -> Result<()> {
-        let (from, to) = (&self.file.file, &self.target.file);
-        let state = &self.target.state;
+    fn commit(self, changes: &[Replacement]) -> Result<()> {
         for x in changes {
             ensure!(
-                from.link_exists(&x.name),
+                self.group.group.link_exists(&x.name),
                 "nothing to write to {}",
                 x.target
             );
         }
+        match self.side {
+            Some(side) => side.commit(changes, &self.target),
+            None => commit_inside(&self.group.group, changes, &self.target),
+        }
+    }
+}
+
+impl SideFile {
+    fn commit(mut self, changes: &[Replacement], target: &H5File) -> Result<()> {
+        let (from, to, state) = (&self.file.file, &target.file, &target.state);
         set_mark(from, &Replacement::to_json(changes)?)?;
         from.flush()?;
         let _commit = state.lock_commits();
-        state.reserve(to, from.size())?;
+        state.reserve(to, from.size() + text::copied_bytes(from)?)?;
 
         let _change = state.change();
         let _metadata = HeldMetadata::new(to)?;
@@ -127,6 +201,71 @@ impl DraftOp<H5> for H5Draft {
         self.path.is_needed = false;
         Ok(())
     }
+}
+
+/// `hidden` is a group without a link in the same file.
+fn commit_inside(hidden: &Group, changes: &[Replacement], target: &H5File) -> Result<()> {
+    let (to, state) = (&target.file, &target.state);
+    let _commit = state.lock_commits();
+    state.reserve(to, 2 * OBJECT_BYTES)?;
+    let _change = state.change();
+    let _metadata = HeldMetadata::new(to)?;
+    make_room(to, state)?;
+    for x in changes {
+        ensure!(x.keep.is_none(), "cannot keep a part of {}", x.target);
+        make_link_room(&open_object(hidden, &x.name)?)?;
+    }
+    // Otherwise it is deleted when it is closed
+    add_owner(hidden)?;
+    let result = (|| {
+        flush(to, state)?;
+        let mut mark = vec![INSIDE];
+        mark.extend_from_slice(token(hidden)?.as_bytes());
+        mark.extend(Replacement::to_json(changes)?);
+        set_mark(to, &mark)
+    })();
+    if result.is_err() {
+        remove_owner(hidden)?;
+        return result;
+    }
+    flush(to, state)?;
+    apply_inside(hidden, to, state, changes)
+        .context("the change is incomplete, opening the file again finishes it")
+}
+
+/// Can be repeated, wherever it was interrupted.
+fn apply_inside(
+    hidden: &Group,
+    to: &File,
+    state: &FileState,
+    changes: &[Replacement],
+) -> Result<()> {
+    let mut missing = Vec::new();
+    for x in changes {
+        let new = open_object(hidden, &x.name)?;
+        let is_done = exists(to, &x.target) && token(&open_object(to, &x.target)?)? == token(&new)?;
+        // Killed during a flush, the number of links can be wrong
+        match (info(&new)?.rc, is_done) {
+            (1, true) => add_owner(&new)?,
+            (2, false) => remove_owner(&new)?,
+            _ => {}
+        }
+        if !is_done {
+            if exists(to, &x.target) {
+                delete(to, state, &x.target)?;
+            }
+            missing.push(x);
+        }
+    }
+    flush(to, state)?;
+    // The hidden group keeps its link: HDF5 writes links in any order
+    for x in missing {
+        add_link(hidden, &x.name, to, &x.target)?;
+    }
+    flush(to, state)?;
+    to.delete_attr(MARK)?;
+    flush(to, state)?;
+    remove_owner(hidden)
 }
 
 /// Killed during a commit, HDF5 may not have written the length of the file.
@@ -177,6 +316,17 @@ pub(super) fn finish(file: &H5File) -> Result<()> {
         return Ok(());
     };
     let path = PathBuf::from(file.file.filename());
+    if let Some((&INSIDE, mark)) = name.split_first() {
+        ensure!(
+            file.state.is_writable(),
+            "a change of {} was interrupted. Open it once for writing to finish it",
+            path.display()
+        );
+        return finish_inside(file, mark).with_context(|| {
+            let path = path.display();
+            format!("cannot finish the interrupted change of {path}")
+        });
+    }
     let Some(draft) = find_draft(&path, &String::from_utf8_lossy(&name)) else {
         warn!(
             "data of {} can be missing: a change was interrupted, and {} with the new data is gone",
@@ -199,7 +349,8 @@ pub(super) fn finish(file: &H5File) -> Result<()> {
     let finish = || {
         let from = File::open(&draft.path)?;
         let changes = get_mark(&from)?.context("no list of changes")?;
-        file.state.reserve(&file.file, from.size())?;
+        let bytes = from.size() + text::copied_bytes(&from)?;
+        file.state.reserve(&file.file, bytes)?;
         let _change = file.state.change();
         let _metadata = HeldMetadata::new(&file.file)?;
         let changes = Replacement::from_json(&changes)?;
@@ -214,6 +365,52 @@ pub(super) fn finish(file: &H5File) -> Result<()> {
     })?;
     draft.is_needed = false;
     Ok(())
+}
+
+fn finish_inside(file: &H5File, mark: &[u8]) -> Result<()> {
+    let (token, changes) = mark
+        .split_first_chunk::<{ size_of::<H5O_token_t>() }>()
+        .context("no address")?;
+    let changes = Replacement::from_json(changes)?;
+    let hidden = open_token(&file.file, Token(*token))?.as_group()?;
+    file.state.reserve(&file.file, 2 * OBJECT_BYTES)?;
+    let _change = file.state.change();
+    let _metadata = HeldMetadata::new(&file.file)?;
+    apply_inside(&hidden, &file.file, &file.state, &changes)
+}
+
+/// Address of an object.
+#[derive(Clone, Copy, PartialEq)]
+struct Token([u8; size_of::<H5O_token_t>()]);
+
+impl Token {
+    fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+fn token(object: &Location) -> Result<Token> {
+    // SAFETY: an array of bytes.
+    Ok(unsafe { std::mem::transmute::<H5O_token_t, Token>(info(object)?.token) })
+}
+
+fn info(object: &Location) -> Result<H5O_info2_t> {
+    let mut info = MaybeUninit::<H5O_info2_t>::zeroed();
+    let _guard = hdf5_sys::LOCK.lock();
+    // SAFETY: open object, valid pointer.
+    let status = unsafe { H5Oget_info3(object.id(), info.as_mut_ptr(), H5O_INFO_BASIC) };
+    ensure!(status >= 0, "HDF5 cannot read a header");
+    // SAFETY: filled above, and zeros are valid too.
+    Ok(unsafe { info.assume_init() })
+}
+
+fn open_token(file: &File, token: Token) -> Result<Location> {
+    let _guard = hdf5_sys::LOCK.lock();
+    // SAFETY: open file. HDF5 checks the address.
+    let id =
+        unsafe { H5Oopen_by_token(file.id(), std::mem::transmute::<Token, H5O_token_t>(token)) };
+    // SAFETY: a new id, which nothing else closes.
+    Ok(unsafe { from_id(id) }?)
 }
 
 /// Files can come from others, so only names of drafts are valid.
@@ -251,6 +448,7 @@ fn apply(from: &File, to: &File, state: &FileState, changes: &[Replacement]) -> 
     let hidden = hidden_group(to)?;
     for (x, is_new) in changes.iter().zip(is_new) {
         copy(from, &x.name, &hidden)?;
+        text::copy(from, &x.name, &hidden, state)?;
         make_link_room(&open_object(&hidden, &x.name)?)?;
         if let Some(keep) = &x.keep {
             let group = hidden.group(&x.name)?;
@@ -295,6 +493,14 @@ fn add_owner(object: &Location) -> Result<()> {
     let _guard = hdf5_sys::LOCK.lock();
     // SAFETY: open object.
     let status = unsafe { H5Oincr_refcount(object.id()) };
+    ensure!(status >= 0, "HDF5 cannot change a header");
+    Ok(())
+}
+
+fn remove_owner(object: &Location) -> Result<()> {
+    let _guard = hdf5_sys::LOCK.lock();
+    // SAFETY: open object.
+    let status = unsafe { H5Odecr_refcount(object.id()) };
     ensure!(status >= 0, "HDF5 cannot change a header");
     Ok(())
 }
@@ -383,13 +589,12 @@ pub(super) fn adopt(to: &Group, state: &FileState, hidden: &Group, name: &str) -
 /// Killed in between, the group would be unreadable. So this adds one part, which is large
 /// enough for later changes.
 pub(super) fn make_room(group: &Group, state: &FileState) -> Result<()> {
-    const ROOM: usize = 1 << 10;
     const NAME: &str = "anndata-rs-room";
     if has_attribute(group, NAME)? {
         // The program was killed here
         return Ok(group.delete_attr(NAME)?);
     }
-    if free_space(group)? < ROOM as u64 / 4 {
+    if free_space(group)? < MIN_ROOM {
         let room = group.new_attr_builder();
         room.with_data(&[0_u8; ROOM]).create(NAME)?;
         flush(&group.file()?, state)?;
@@ -402,10 +607,7 @@ pub(super) fn make_room(group: &Group, state: &FileState) -> Result<()> {
 fn make_link_room(object: &Location) -> Result<()> {
     if free_space(object)? < 16 {
         add_owner(object)?;
-        let _guard = hdf5_sys::LOCK.lock();
-        // SAFETY: open object, which keeps one owner.
-        let status = unsafe { H5Odecr_refcount(object.id()) };
-        ensure!(status >= 0, "HDF5 cannot change a header");
+        remove_owner(object)?;
     }
     Ok(())
 }
@@ -464,6 +666,24 @@ fn copy(from: &File, name: &str, to: &Group) -> Result<()> {
     Ok(())
 }
 
+fn add_link(from: &Group, name: &str, to: &Group, target: &str) -> Result<()> {
+    let (name, path) = (CString::new(name)?, CString::new(target)?);
+    let _guard = hdf5_sys::LOCK.lock();
+    // SAFETY: open groups, valid strings.
+    let status = unsafe {
+        H5Lcreate_hard(
+            from.id(),
+            name.as_ptr(),
+            to.id(),
+            path.as_ptr(),
+            H5P_DEFAULT,
+            H5P_DEFAULT,
+        )
+    };
+    ensure!(status >= 0, "HDF5 cannot add {target}");
+    Ok(())
+}
+
 fn move_link(from: &Group, name: &str, to: &Group, target: &str) -> Result<()> {
     let (name, path) = (CString::new(name)?, CString::new(target)?);
     let _guard = hdf5_sys::LOCK.lock();
@@ -508,7 +728,7 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use crate::repair;
-    use anndata::backend::{Backend, GroupOp, StoreOp};
+    use anndata::backend::{Backend, DatasetOp, GroupOp, StoreOp};
 
     fn write(group: &H5Group, name: &str, value: i32) {
         let x = ndarray::Array1::from_elem(50_000, value);
@@ -536,7 +756,7 @@ mod tests {
             write(&group, "other", 3);
             drop(group);
 
-            let draft = file.new_draft().unwrap();
+            let draft = file.new_draft(None).unwrap();
             let new = draft.group().new_group("0").unwrap();
             write(&new, "x", 4);
             drop(new);
@@ -547,10 +767,11 @@ mod tests {
                 keep: keep.map(Into::into),
             };
             let changes = [change("0", "a", Some("index")), change("1", "b", None)];
-            let from = &draft.file.file;
+            let side = draft.side.as_ref().unwrap();
+            let from = &side.file.file;
             set_mark(from, &Replacement::to_json(&changes).unwrap()).unwrap();
             from.flush().unwrap();
-            let name = draft.path.path.file_name().unwrap().to_owned();
+            let name = side.path.path.file_name().unwrap().to_owned();
             set_mark(&file.file, name.to_str().unwrap().as_bytes()).unwrap();
             if step > 0 {
                 file.file.relink("a/index", "0.kept").unwrap();
@@ -566,7 +787,7 @@ mod tests {
                 file.file.relink("1", "b").unwrap();
             }
             let saved = dir.path().join("saved");
-            let draft_path = draft.path.path.clone();
+            let draft_path = side.path.path.clone();
             std::fs::copy(&draft_path, &saved).unwrap();
             drop(draft);
             file.close().unwrap();
@@ -588,6 +809,127 @@ mod tests {
             assert_eq!(names, ["a", "b"]);
             assert!(get_mark(&file.file).unwrap().is_none());
         }
+    }
+
+    /// Same for changes within the file.
+    #[test]
+    fn test_finish_inside() {
+        let dir = tempfile::tempdir().unwrap();
+        for step in 0..4 {
+            let path = dir.path().join(format!("{step}.h5"));
+            let copied = dir.path().join(format!("{step} copy.h5"));
+            let file = H5::new(&path).unwrap();
+            let group = file.new_group("a").unwrap();
+            let small = |group: &Group, name: &str, value: i32| {
+                let new = group.new_dataset::<i32>().shape(10).create(name).unwrap();
+                new.write_raw(&[value; 10]).unwrap();
+            };
+            small(&group.group, "x", 1);
+            write(&group, "large", 2);
+            assert!(!has_room(&file.file, &"x".repeat(1_000)));
+            make_room(&file.file, &file.state).unwrap();
+            assert!(has_room(&file.file, "a/x"));
+            drop(group);
+            assert!(is_small(&file.file, "a/x"));
+            assert!(!is_small(&file.file, "a"));
+            assert!(!is_small(&file.file, "b"));
+
+            let draft = file.new_draft(Some("a/x")).unwrap();
+            assert!(draft.side.is_none());
+            let hidden = &draft.group.group;
+            small(hidden, "0", 3);
+            let changes = [Replacement {
+                name: "0".into(),
+                target: "a/x".into(),
+                keep: None,
+            }];
+            add_owner(hidden).unwrap();
+            let mut mark = vec![INSIDE];
+            mark.extend_from_slice(token(hidden).unwrap().as_bytes());
+            mark.extend(Replacement::to_json(&changes).unwrap());
+            set_mark(&file.file, &mark).unwrap();
+            if step > 0 {
+                file.file.unlink("a/x").unwrap();
+            }
+            if step > 1 {
+                add_link(hidden, "0", &file.file, "a/x").unwrap();
+            }
+            // Written before the link, or after it
+            let new = open_object(hidden, "0").unwrap();
+            match step {
+                1 => add_owner(&new).unwrap(),
+                2 => remove_owner(&new).unwrap(),
+                _ => {}
+            }
+            flush(&file.file, &file.state).unwrap();
+            match step {
+                1 => remove_owner(&new).unwrap(),
+                2 => add_owner(&new).unwrap(),
+                _ => {}
+            }
+            drop(new);
+            if step > 2 {
+                file.file.delete_attr(MARK).unwrap();
+                flush(&file.file, &file.state).unwrap();
+            }
+            std::fs::copy(&path, &copied).unwrap();
+            drop(draft);
+            file.close().unwrap();
+
+            if step < 3 {
+                let error = H5::open(&copied).err().unwrap().to_string();
+                assert!(error.contains("was interrupted"), "{error}");
+            }
+            H5::open_rw(&copied).unwrap().close().unwrap();
+            let file = H5::open(&copied).unwrap();
+            let new = file.file.dataset("a/x").unwrap();
+            assert_eq!(new.read_raw::<i32>().unwrap(), [3; 10]);
+            if step < 3 {
+                assert_eq!(info(&new).unwrap().rc, 1);
+            }
+            assert_eq!(read(&file.file, "a/large"), [2]);
+            assert_eq!(file.file.member_names().unwrap(), ["a"]);
+            assert!(get_mark(&file.file).unwrap().is_none());
+        }
+    }
+
+    /// Small elements are replaced within the file, single numbers where they are.
+    #[test]
+    fn test_small() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.h5");
+        let file = H5::new(&path).unwrap();
+        let old = file.new_scalar_dataset("x", &1_i64).unwrap();
+        assert!(!old.overwrite_scalar(&2_i32).unwrap());
+        assert!(old.overwrite_scalar(&2_i64).unwrap());
+        assert_eq!(old.read_scalar::<i64>().unwrap(), 2);
+        let old = file.new_scalar_dataset("text", &"x".to_owned()).unwrap();
+        assert!(!old.overwrite_scalar(&"y".to_owned()).unwrap());
+        drop(old);
+        assert!(is_small(&file.file, "text"));
+        file.new_scalar_dataset("long", &"x".repeat(100_000))
+            .unwrap();
+        assert!(!is_small(&file.file, "long"));
+
+        file.close().unwrap();
+        let file = H5::open_rw(&path).unwrap();
+        for i in 0..100 {
+            let draft = file.new_draft(Some("text")).unwrap();
+            let new = format!("{i}");
+            drop(draft.group().new_scalar_dataset("0", &new).unwrap());
+            let change = Replacement {
+                name: "0".into(),
+                target: "text".into(),
+                keep: None,
+            };
+            draft.commit(&[change]).unwrap();
+            let text = file.open_dataset("text").unwrap();
+            assert_eq!(text.read_scalar::<String>().unwrap(), new);
+        }
+        // The space is used again
+        assert!(file.file.size() < 150_000 + 64 * 1024);
+        file.close().unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     /// Files can come from others: no other files are used or deleted.

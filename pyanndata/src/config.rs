@@ -104,7 +104,7 @@ pub fn py_set_default_write_config(config: &Bound<'_, PyDict>) -> PyResult<()> {
 /// >>> import anndata_rs
 /// >>> config = anndata_rs.get_write_options()
 /// >>> print(config["compression"])
-/// Compression.zstd(5)
+/// Compression.zstd(2)
 /// >>> print(config["block_size"])
 /// None
 #[pyfunction]

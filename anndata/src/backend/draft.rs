@@ -57,6 +57,8 @@ pub struct Draft<B: Backend> {
     store: B::Store,
     aside: Option<B::Draft>,
     changes: Vec<Replacement>,
+    /// Of one element.
+    is_single: bool,
 }
 
 impl<B: Backend> Draft<B> {
@@ -66,6 +68,16 @@ impl<B: Backend> Draft<B> {
             store,
             aside: None,
             changes: Vec::new(),
+            is_single: false,
+        }
+    }
+
+    /// For one call of [`Self::replace`]. Can be faster.
+    #[must_use]
+    pub fn new_single(store: B::Store) -> Self {
+        Self {
+            is_single: true,
+            ..Self::new(store)
         }
     }
 
@@ -82,8 +94,13 @@ impl<B: Backend> Draft<B> {
             "cannot change {target}: the file is open read-only"
         );
         if self.aside.is_none() {
-            self.aside = Some(self.store.new_draft()?);
+            let only = self.is_single.then_some(target);
+            self.aside = Some(self.store.new_draft(only)?);
         }
+        ensure!(
+            !self.is_single || self.changes.is_empty(),
+            "only one element can be replaced"
+        );
         let name = self.changes.len().to_string();
         self.changes.push(Replacement {
             name: name.clone(),

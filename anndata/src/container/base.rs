@@ -115,7 +115,7 @@ impl<T> Slot<T> {
 fn replace<B: Backend>(container: &mut DataContainer<B>, data: &impl Writable) -> Result<()> {
     container.check_writable()?;
     data.check()?;
-    let mut draft = Draft::new(container.store()?);
+    let mut draft = Draft::new_single(container.store()?);
     data.stage(&mut draft, container)?;
     draft.commit([container])
 }
@@ -617,7 +617,7 @@ impl<B: Backend> InnerArrayElem<B> {
         &mut self,
         write: impl FnOnce(&B::Group, &str) -> Result<DataContainer<B>>,
     ) -> Result<()> {
-        let mut draft = Draft::new(self.container.store()?);
+        let mut draft = Draft::new_single(self.container.store()?);
         let (group, name) = draft.replace(&self.container.path(), None)?;
         drop(write(group, &name)?);
         draft.commit([&mut self.container])?;

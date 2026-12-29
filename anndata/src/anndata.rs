@@ -6,10 +6,10 @@ use elem_io::{open_df, open_mappings};
 
 use crate::{
     ArrayElemOp, AxisArraysOp, ElemCollectionOp,
-    backend::{Backend, DataContainer, IoError, StoreOp},
+    backend::{Backend, DataContainer, Draft, IoError, StoreOp, write_file},
     container::{
-        ArrayElem, AxisArrays, DataFrameElem, Dim, ElemCollection, InnerDataFrameElem, Slot,
-        collection::InnerAxisArrays, create_placeholder, write_placeholder,
+        ArrayElem, AxisArrays, DataFrameElem, Dim, ElemCollection, InnerArrayElem,
+        InnerDataFrameElem, Slot, create_placeholder, stage_placeholder, write_placeholder,
     },
     data::*,
     traits::AnnDataOp,
@@ -17,6 +17,7 @@ use crate::{
 
 use anyhow::{Result, bail, ensure};
 use itertools::Itertools;
+use polars::prelude::DataFrame;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -201,7 +202,7 @@ impl<B: Backend> AnnData<B> {
         let n_vars = Dim::empty();
         let (obsm, obsp, varm, varp, uns, layers) = open_mappings(&file, &n_obs, &n_vars)?;
         for name in ["obs", "var"] {
-            create_placeholder::<B>(&file, name, 0)?;
+            create_placeholder::<B, _>(&file, name, 0)?;
         }
         Ok(Self {
             x: Slot::none(),
@@ -219,15 +220,46 @@ impl<B: Backend> AnnData<B> {
         })
     }
 
-    /// Dataframes in `obsm` are indexed by the obs names.
-    pub(crate) fn update_obsm_index(&self) -> Result<()> {
-        let mut obsm = self.obsm.lock();
-        obsm.as_mut().map_or(Ok(()), InnerAxisArrays::update_index)
+    /// Set the names of `table`, and of the data frames in `arrays`.
+    pub(crate) fn set_names(
+        &self,
+        table: &DataFrameElem<B>,
+        arrays: &AxisArrays<B>,
+        index: DataFrameIndex,
+    ) -> Result<()> {
+        let mut table = table.inner()?;
+        let mut draft = Draft::new(self.file.clone());
+        let name = table.stage_index(&mut draft, &index)?;
+        commit_with_names(draft, Some(table.container()), arrays, &index)?;
+        table.use_index(index, &name)
     }
 
-    pub(crate) fn update_varm_index(&self) -> Result<()> {
-        let mut varm = self.varm.lock();
-        varm.as_mut().map_or(Ok(()), InnerAxisArrays::update_index)
+    /// Set the names of the data frames in `obsm` or `varm`.
+    pub(crate) fn set_frame_names(
+        &self,
+        arrays: &AxisArrays<B>,
+        index: &DataFrameIndex,
+    ) -> Result<()> {
+        commit_with_names(Draft::new(self.file.clone()), None, arrays, index)
+    }
+
+    /// Replace `obs` or `var` with a placeholder of `n` rows.
+    pub(crate) fn delete_table(
+        &self,
+        name: &str,
+        table: &DataFrameElem<B>,
+        arrays: &AxisArrays<B>,
+        n: usize,
+    ) -> Result<()> {
+        let mut slot = table.lock();
+        if let Some(x) = slot.as_mut() {
+            let mut draft = Draft::new(self.file.clone());
+            stage_placeholder(&mut draft, name, n)?;
+            commit_with_names(draft, Some(x.container()), arrays, &n.into())?;
+            *slot = None;
+            return Ok(());
+        }
+        write_placeholder::<B>(&self.file, name, n)
     }
 
     /// Python cannot open files without `obs` and `var`.
@@ -273,65 +305,65 @@ impl<B: Backend> AnnData<B> {
         };
 
         utils::check_output(&self.filename(), filename.as_ref())?;
-        let adata = AnnData::<O>::new(filename)?;
+        write_file::<O>(filename.as_ref(), |path| {
+            let adata = AnnData::<O>::new(path)?;
 
-        adata.set_n_obs(self.n_obs()?)?;
-        adata.set_n_vars(self.n_vars()?)?;
+            adata.set_n_obs(self.n_obs()?)?;
+            adata.set_n_vars(self.n_vars()?)?;
 
-        if !self.get_obs().is_none() && saved_fields.contains("obs") {
-            adata.set_obs_names(self.obs_names()?)?;
-            adata.set_obs(self.read_obs()?)?;
-        }
-        if !self.get_var().is_none() && saved_fields.contains("var") {
-            adata.set_var_names(self.var_names()?)?;
-            adata.set_var(self.read_var()?)?;
-        }
-
-        if saved_fields.contains("X") {
-            if let Some(chunk_size) = chunk_size {
-                if let Some(chunks) = self.x.chunks::<ArrayData>(chunk_size)? {
-                    chunks
-                        .map_ok(|x| x.0)
-                        .process_results(|iter| adata.set_x_from_iter(iter))??;
-                }
-            } else if let Some(x) = self.x.read::<ArrayData>()? {
-                adata.set_x(x)?;
+            if !self.get_obs().is_none() && saved_fields.contains("obs") {
+                adata.new_table("obs", &adata.obs, self.obs_names()?, &self.read_obs()?)?;
             }
-        }
+            if !self.get_var().is_none() && saved_fields.contains("var") {
+                adata.new_table("var", &adata.var, self.var_names()?, &self.read_var()?)?;
+            }
 
-        if saved_fields.contains("obsm") {
-            self.obsm()?
-                .iter_item::<ArrayData>()?
-                .process_results(|it| adata.set_obsm(it))??;
-        }
-        if saved_fields.contains("obsp") {
-            self.obsp()?
-                .iter_item::<ArrayData>()?
-                .process_results(|it| adata.set_obsp(it))??;
-        }
-        if saved_fields.contains("varm") {
-            self.varm()?
-                .iter_item::<ArrayData>()?
-                .process_results(|it| adata.set_varm(it))??;
-        }
-        if saved_fields.contains("varp") {
-            self.varp()?
-                .iter_item::<ArrayData>()?
-                .process_results(|it| adata.set_varp(it))??;
-        }
-        if saved_fields.contains("uns") {
-            self.uns()?
-                .iter_item::<Data>()?
-                .process_results(|it| adata.set_uns(it))??;
-        }
-        if saved_fields.contains("layers") {
-            self.layers()?
-                .iter_item::<ArrayData>()?
-                .process_results(|it| adata.set_layers(it))??;
-        }
+            if saved_fields.contains("X") {
+                if let Some(chunk_size) = chunk_size {
+                    if let Some(chunks) = self.x.chunks::<ArrayData>(chunk_size)? {
+                        chunks
+                            .map_ok(|x| x.0)
+                            .process_results(|iter| adata.set_x_from_iter(iter))??;
+                    }
+                } else if let Some(x) = self.x.read::<ArrayData>()? {
+                    adata.set_x(x)?;
+                }
+            }
 
-        adata.write_placeholders(self.n_obs()?, self.n_vars()?)?;
-        adata.close()
+            if saved_fields.contains("obsm") {
+                self.obsm()?
+                    .iter_item::<ArrayData>()?
+                    .process_results(|it| adata.set_obsm(it))??;
+            }
+            if saved_fields.contains("obsp") {
+                self.obsp()?
+                    .iter_item::<ArrayData>()?
+                    .process_results(|it| adata.set_obsp(it))??;
+            }
+            if saved_fields.contains("varm") {
+                self.varm()?
+                    .iter_item::<ArrayData>()?
+                    .process_results(|it| adata.set_varm(it))??;
+            }
+            if saved_fields.contains("varp") {
+                self.varp()?
+                    .iter_item::<ArrayData>()?
+                    .process_results(|it| adata.set_varp(it))??;
+            }
+            if saved_fields.contains("uns") {
+                self.uns()?
+                    .iter_item::<Data>()?
+                    .process_results(|it| adata.set_uns(it))??;
+            }
+            if saved_fields.contains("layers") {
+                self.layers()?
+                    .iter_item::<ArrayData>()?
+                    .process_results(|it| adata.set_layers(it))??;
+            }
+
+            adata.write_placeholders(self.n_obs()?, self.n_vars()?)?;
+            adata.close()
+        })
     }
 
     /// Write a subset of the `AnnData` object to a new file.
@@ -353,46 +385,63 @@ impl<B: Backend> AnnData<B> {
         let n_obs = SelectInfoElemBounds::new(&obs_idx, self.n_obs()?)?.len();
         let n_vars = SelectInfoElemBounds::new(&var_idx, self.n_vars()?)?.len();
         utils::check_output(&self.filename(), filename.as_ref())?;
-        let adata = AnnData::<O>::new(filename)?;
-        adata.set_n_obs(n_obs)?;
-        adata.set_n_vars(n_vars)?;
+        write_file::<O>(filename.as_ref(), |path| {
+            let adata = AnnData::<O>::new(path)?;
+            adata.set_n_obs(n_obs)?;
+            adata.set_n_vars(n_vars)?;
 
-        if !self.get_obs().is_none() {
-            adata.set_obs_names(self.obs_names()?.select(obs_idx)?)?;
-            let obs = Selectable::select_axis(&self.read_obs()?, 0, obs_idx)?;
-            adata.set_obs(obs)?;
-        }
-        if !self.get_var().is_none() {
-            adata.set_var_names(self.var_names()?.select(var_idx)?)?;
-            let var = Selectable::select_axis(&self.read_var()?, 0, var_idx)?;
-            adata.set_var(var)?;
-        }
+            if !self.get_obs().is_none() {
+                let obs = Selectable::select_axis(&self.read_obs()?, 0, obs_idx)?;
+                adata.new_table("obs", &adata.obs, self.obs_names()?.select(obs_idx)?, &obs)?;
+            }
+            if !self.get_var().is_none() {
+                let var = Selectable::select_axis(&self.read_var()?, 0, var_idx)?;
+                adata.new_table("var", &adata.var, self.var_names()?.select(var_idx)?, &var)?;
+            }
 
-        if let Some(x) = self.x.slice::<ArrayData, _>(&selection)? {
-            adata.set_x(x)?;
-        }
+            if let Some(x) = self.x.slice::<ArrayData, _>(&selection)? {
+                adata.set_x(x)?;
+            }
 
-        self.obsm()?
-            .iter_item_slice::<ArrayData, _>([obs_idx.clone(), full.clone()])?
-            .process_results(|it| adata.set_obsm(it))??;
-        self.obsp()?
-            .iter_item_slice::<ArrayData, _>([obs_idx.clone(), obs_idx.clone()])?
-            .process_results(|it| adata.set_obsp(it))??;
-        self.varm()?
-            .iter_item_slice::<ArrayData, _>([var_idx.clone(), full])?
-            .process_results(|it| adata.set_varm(it))??;
-        self.varp()?
-            .iter_item_slice::<ArrayData, _>([var_idx.clone(), var_idx.clone()])?
-            .process_results(|it| adata.set_varp(it))??;
-        self.uns()?
-            .iter_item::<Data>()?
-            .process_results(|it| adata.set_uns(it))??;
-        self.layers()?
-            .iter_item_slice::<ArrayData, _>(&selection)?
-            .process_results(|it| adata.set_layers(it))??;
+            self.obsm()?
+                .iter_item_slice::<ArrayData, _>([obs_idx.clone(), full.clone()])?
+                .process_results(|it| adata.set_obsm(it))??;
+            self.obsp()?
+                .iter_item_slice::<ArrayData, _>([obs_idx.clone(), obs_idx.clone()])?
+                .process_results(|it| adata.set_obsp(it))??;
+            self.varm()?
+                .iter_item_slice::<ArrayData, _>([var_idx.clone(), full])?
+                .process_results(|it| adata.set_varm(it))??;
+            self.varp()?
+                .iter_item_slice::<ArrayData, _>([var_idx.clone(), var_idx.clone()])?
+                .process_results(|it| adata.set_varp(it))??;
+            self.uns()?
+                .iter_item::<Data>()?
+                .process_results(|it| adata.set_uns(it))??;
+            self.layers()?
+                .iter_item_slice::<ArrayData, _>(&selection)?
+                .process_results(|it| adata.set_layers(it))??;
 
-        adata.write_placeholders(n_obs, n_vars)?;
-        adata.close()
+            adata.write_placeholders(n_obs, n_vars)?;
+            adata.close()
+        })
+    }
+
+    /// Write `obs` or `var` of a new file.
+    fn new_table(
+        &self,
+        name: &str,
+        table: &DataFrameElem<B>,
+        index: DataFrameIndex,
+        data: &DataFrame,
+    ) -> Result<()> {
+        table.insert(InnerDataFrameElem::new(
+            &self.file,
+            name,
+            Some(index),
+            data,
+        )?);
+        Ok(())
     }
 
     /// Get the filename of the `AnnData` file.
@@ -451,48 +500,55 @@ impl<B: Backend> AnnData<B> {
             .then(|| anyhow::Ok(SelectInfoElemBounds::new(var_ix, vars_lock.get())?.len()))
             .transpose()?;
 
-        self.x
-            .lock()
-            .as_mut()
-            .map(|x| x.subset(slice))
+        // All in one draft: parts of different sizes would not fit together.
+        let mut draft = Draft::new(self.file.clone());
+        let mut x = self.x.lock();
+        let new_x = x
+            .as_ref()
+            .map(|x| x.stage_subset(&mut draft, slice, None))
             .transpose()?;
-
-        // Names first: dataframes in `obsm` get them
-        match self.obs.lock().as_mut() {
-            Some(x) => x.subset_axis(0, obs_ix)?,
-            None => write_placeholder::<B>(&self.file, "obs", new_n_obs.unwrap_or(0))?,
+        let mut obs = self.obs.lock();
+        let (obsm, obsp) = (self.obsm.lock(), self.obsp.lock());
+        let mut var = self.var.lock();
+        let (varm, varp) = (self.varm.lock(), self.varp.lock());
+        let layers = self.layers.lock();
+        let (mut arrays, mut tables) = (Vec::new(), Vec::new());
+        for (name, table, rows, n, axis_arrays) in [
+            ("obs", &mut obs, obs_ix, new_n_obs, [&obsm, &obsp]),
+            ("var", &mut var, var_ix, new_n_vars, [&varm, &varp]),
+        ] {
+            let n = n.unwrap_or(0);
+            let index = if let Some(table) = table.as_mut() {
+                let new = table.stage_subset(&mut draft, &[rows, &SelectInfoElem::full()])?;
+                let index = new.1.clone();
+                tables.push((table, new));
+                index
+            } else {
+                stage_placeholder(&mut draft, name, n)?;
+                n.into()
+            };
+            let index = (!index.is_empty()).then_some(&index);
+            for x in axis_arrays.into_iter().filter_map(|x| x.as_ref()) {
+                arrays.extend(x.stage_subset(&mut draft, rows, rows, index)?);
+            }
         }
-        self.obsm
-            .lock()
-            .as_mut()
-            .map(|obsm| obsm.subset(&[obs_ix]))
-            .transpose()?;
-        self.obsp
-            .lock()
-            .as_mut()
-            .map(|obsp| obsp.subset(&[obs_ix]))
-            .transpose()?;
-
-        match self.var.lock().as_mut() {
-            Some(x) => x.subset_axis(0, var_ix)?,
-            None => write_placeholder::<B>(&self.file, "var", new_n_vars.unwrap_or(0))?,
+        if let Some(layers) = layers.as_ref() {
+            arrays.extend(layers.stage_subset(&mut draft, obs_ix, var_ix, None)?);
         }
-        self.varm
-            .lock()
-            .as_mut()
-            .map(|varm| varm.subset(&[var_ix]))
-            .transpose()?;
-        self.varp
-            .lock()
-            .as_mut()
-            .map(|varp| varp.subset(&[var_ix]))
-            .transpose()?;
 
-        self.layers
-            .lock()
-            .as_mut()
-            .map(|layers| layers.subset(&[obs_ix, var_ix]))
-            .transpose()?;
+        let containers = arrays.iter_mut().map(|x| x.0.container());
+        let containers = containers.chain(tables.iter_mut().map(|x| x.0.container()));
+        draft.commit(containers.chain(x.iter_mut().map(InnerArrayElem::container)))?;
+
+        for (table, new) in tables {
+            table.finish_subset(new);
+        }
+        for (mut array, new) in arrays {
+            array.finish_subset(new)?;
+        }
+        if let (Some(x), Some(new)) = (x.as_mut(), new_x) {
+            x.finish_subset(new)?;
+        }
 
         if let Some(n) = new_n_obs {
             obs_lock.set(n);
@@ -503,4 +559,24 @@ impl<B: Backend> AnnData<B> {
 
         Ok(())
     }
+}
+
+/// Commit changes to `table` together with new names for the data frames in `arrays`.
+fn commit_with_names<B: Backend>(
+    mut draft: Draft<B>,
+    table: Option<&mut DataContainer<B>>,
+    arrays: &AxisArrays<B>,
+    index: &DataFrameIndex,
+) -> Result<()> {
+    let arrays = arrays.lock();
+    let mut frames = arrays.as_ref().map_or(Ok(vec![]), |x| x.data_frames())?;
+    let names: Vec<_> = frames
+        .iter()
+        .map(|x| x.stage_index(&mut draft, index))
+        .try_collect()?;
+    draft.commit(frames.iter_mut().map(|x| x.container()).chain(table))?;
+    for (x, name) in frames.iter_mut().zip(names) {
+        name.map_or(Ok(()), |name| x.use_index(&name))?;
+    }
+    Ok(())
 }

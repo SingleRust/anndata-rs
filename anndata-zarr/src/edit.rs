@@ -34,6 +34,8 @@ pub(crate) struct Changes {
     version: Version,
     /// Groups without consolidated metadata.
     ready: HashSet<String>,
+    /// Whether old drafts were deleted.
+    pub(crate) is_clean: bool,
 }
 
 /// The group that contains `path`.
@@ -97,10 +99,15 @@ impl ZarrStore {
             Version::V3 => GroupBuilder::new().build(self.inner.clone(), path)?,
         };
         group.store_metadata()?;
+        self.mark_ready(path.trim_matches('/'));
+        Ok(group)
+    }
+
+    /// For new groups.
+    pub(crate) fn mark_ready(&self, path: &str) {
         let changes = self.changes.lock();
         let mut changes = changes.unwrap_or_else(PoisonError::into_inner);
-        changes.ready.insert(path.trim_matches('/').to_owned());
-        Ok(group)
+        changes.ready.insert(path.to_owned());
     }
 }
 

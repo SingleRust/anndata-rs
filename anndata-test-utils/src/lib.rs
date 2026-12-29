@@ -997,6 +997,126 @@ pub fn test_refused_changes<B: Backend>() {
     });
 }
 
+/// All names of files and folders below `dir`.
+fn list_files(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for x in std::fs::read_dir(dir).unwrap() {
+        let x = x.unwrap();
+        out.push(x.file_name().into_string().unwrap());
+        if x.path().is_dir() {
+            out.extend(list_files(&x.path()));
+        }
+    }
+    out
+}
+
+/// What is there stays if the source of new data fails.
+#[allow(clippy::missing_panics_doc)]
+pub fn test_failed_writes<B: Backend>() {
+    with_tmp_dir(|dir| {
+        let path = dir.join("test");
+        let x = Array2::from_shape_fn((40, 3), |(i, j)| i32::try_from(i * j).unwrap());
+        let other = rand_csr::<i32>(40, 3, 20, 1, 9);
+        let table = df!("a" => (0..40).collect_vec()).unwrap();
+        let adata = AnnData::<B>::new(&path).unwrap();
+        adata.set_x(&x).unwrap();
+        adata.set_obs(table.clone()).unwrap();
+        adata.obsm().unwrap().add("x", &x).unwrap();
+        adata.obsm().unwrap().add("table", table.clone()).unwrap();
+        adata.layers().unwrap().add("x", &x).unwrap();
+        adata.close().unwrap();
+
+        let check = |adata: &AnnData<B>| {
+            let is_x = |found: Option<Array2<i32>>| assert_eq!(found.unwrap(), x);
+            is_x(adata.x().unwrap().read().unwrap());
+            let (obsm, layers) = (adata.obsm().unwrap(), adata.layers().unwrap());
+            is_x(obsm.get_item("x").unwrap());
+            is_x(layers.get_item("x").unwrap());
+            assert_eq!(obsm.get_item::<DataFrame>("table").unwrap().unwrap(), table);
+            assert_eq!(
+                (obsm.keys().unwrap().len(), adata.n_obs().unwrap()),
+                (2, 40)
+            );
+            assert_eq!(adata.read_obs().unwrap(), table);
+        };
+        let files = || list_files(&dir).into_iter().sorted().collect_vec();
+        let old = files();
+        for cache in [false, true] {
+            let adata = AnnData::<B>::open(B::open_rw(&path).unwrap()).unwrap();
+            if cache {
+                adata.x().unwrap().inner().unwrap().enable_cache();
+            }
+            check(&adata);
+            let (obsm, layers) = (adata.obsm().unwrap(), adata.layers().unwrap());
+            // The second chunk is of another type, or there are too many rows
+            let dense = ArrayData::from(&x + 1);
+            let mixed = [dense.clone(), other.clone().into()];
+            let long = [dense.clone(), dense.clone()];
+            for chunks in [&mixed, &long] {
+                let chunks = || chunks.clone().into_iter();
+                assert!(adata.set_x_from_iter(chunks()).is_err());
+                for name in ["x", "table", "new"] {
+                    assert!(obsm.add_iter(name, chunks()).is_err());
+                    assert!(layers.add_iter(name, chunks()).is_err());
+                }
+            }
+            assert!(
+                adata
+                    .set_x_from_iter(std::iter::empty::<ArrayData>())
+                    .is_err()
+            );
+            assert!(obsm.add("x", ArrayData::from(array![[1], [2]])).is_err());
+            let rows: SelectInfoElem = vec![3, 40].into();
+            assert!(adata.subset([rows, SelectInfoElem::full()]).is_err());
+            check(&adata);
+            adata.close().unwrap();
+            check(&AnnData::<B>::open(B::open(&path).unwrap()).unwrap());
+            assert_eq!(files(), old);
+        }
+
+        // They work after an error, and all references see the new data
+        let adata = AnnData::<B>::open(B::open_rw(&path).unwrap()).unwrap();
+        let (elem, obsm) = (adata.x().unwrap(), adata.obsm().unwrap());
+        elem.inner().unwrap().enable_cache();
+        assert_eq!(elem.read::<Array2<i32>>().unwrap().unwrap(), x);
+        let parts = || [&x + 1, &x + 2].map(|x| x.slice_move(ndarray::s![..20, ..]));
+        adata.set_x_from_iter(parts().into_iter()).unwrap();
+        obsm.add_iter("x", parts().into_iter()).unwrap();
+        obsm.add_iter("table", parts().into_iter()).unwrap();
+        let [a, b] = parts();
+        let new = ndarray::concatenate![ndarray::Axis(0), a, b];
+        assert_eq!(elem.read::<Array2<i32>>().unwrap().unwrap(), new);
+        adata.close().unwrap();
+        let adata = AnnData::<B>::open(B::open(&path).unwrap()).unwrap();
+        for name in ["x", "table"] {
+            let found = adata.obsm().unwrap().get_item::<Array2<i32>>(name);
+            assert_eq!(found.unwrap().unwrap(), new);
+        }
+
+        // Whole files: `write` fails, as the output is a folder with other files
+        let out = dir.join("out");
+        adata.write::<B, _>(&out, None, None).unwrap();
+        adata.write::<B, _>(&out, None, Some(7)).unwrap();
+        let rows = [SelectInfoElem::from(0..5), SelectInfoElem::full()];
+        adata.write_select::<B, _, _>(&rows, &out).unwrap();
+        let bad_rows = [SelectInfoElem::from(vec![40]), SelectInfoElem::full()];
+        assert!(adata.write_select::<B, _, _>(&bad_rows, &out).is_err());
+        let found = AnnData::<B>::open(B::open(&out).unwrap()).unwrap();
+        assert_eq!(found.n_obs().unwrap(), 5);
+        found.close().unwrap();
+        assert!(
+            !files()
+                .iter()
+                .any(|x| x.contains(".partial") || x.contains(".old"))
+        );
+        let other = dir.join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("a.txt"), "a").unwrap();
+        assert!(adata.write::<B, _>(&other, None, None).is_err());
+        assert_eq!(list_files(&other), ["a.txt"]);
+    });
+}
+
 /// Columns can have the name that the row names are stored under.
 #[allow(clippy::missing_panics_doc)]
 pub fn test_index_column<B: Backend>() {

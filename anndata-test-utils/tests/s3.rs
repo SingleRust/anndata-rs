@@ -17,15 +17,22 @@ use anndata::data::{ArrayData, SelectInfoElem};
 use anndata::{AnnData, AnnDataOp, AnnDataSet, ArrayElemOp, AxisArraysOp, Backend};
 use anndata_zarr::{Zarr, ZarrStore};
 use anyhow::Result;
-use ndarray::{Array2, s};
+use itertools::Itertools as _;
+use ndarray::{Array2, Axis, s};
+use polars::{df, prelude::DataFrame};
+use sprs::{CsMatI, TriMatI};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zarrs_storage::{
     ListableStorageTraits, ReadableStorageTraits, StoreKey, StorePrefix, WritableStorageTraits,
 };
+
+/// How many more copies work.
+static COPIES: AtomicI64 = AtomicI64::new(i64::MAX);
 
 type Objects = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
 
@@ -110,8 +117,19 @@ fn serve(stream: TcpStream, objects: Objects) -> Option<()> {
                 (200, (xml + "</DeleteResult>").into_bytes())
             }
             "PUT" => {
-                objects.insert(key, body);
-                (200, vec![])
+                let source = headers.get("x-amz-copy-source").map(|x| decode(x));
+                if source.is_some() && COPIES.fetch_sub(1, SeqCst) <= 0 {
+                    (403, vec![])
+                } else {
+                    let body = match source {
+                        Some(x) => objects.get(x.trim_start_matches('/').strip_prefix("data/")?)?,
+                        None => &body,
+                    };
+                    let body = body.clone();
+                    objects.insert(key, body);
+                    let xml = "<CopyObjectResult><ETag>0</ETag></CopyObjectResult>";
+                    (200, xml.into())
+                }
             }
             "DELETE" => {
                 objects.remove(&key);
@@ -221,6 +239,38 @@ fn write(path: &str, x: &Array2<f32>) -> Result<AnnData<Zarr>> {
     Ok(adata)
 }
 
+fn to_sparse(x: &Array2<f32>) -> CsMatI<f32, i64, u64> {
+    let mut out = TriMatI::new(x.dim());
+    for ((i, j), v) in x.indexed_iter().filter(|x| *x.1 != 0.0) {
+        out.add_triplet(i, j, *v);
+    }
+    out.to_csr()
+}
+
+/// The server fails after some copies.
+fn check_failed_copies(adata: &AnnData<Zarr>, url: &str) -> Result<()> {
+    let open = || AnnData::<Zarr>::open(Zarr::open(url)?);
+    let new = Array2::from_shape_fn((3, 5), |(i, j)| (i + j) as f32);
+    let read = |name: &str| open()?.obsm()?.get_item::<Array2<f32>>(name);
+    let old = read("new")?;
+    COPIES.store(0, SeqCst);
+    let error = adata.obsm()?.add("new", new.clone()).err().unwrap();
+    assert!(
+        format!("{error:#}").contains("the new data is in "),
+        "{error:#}"
+    );
+    assert!(old.is_some());
+    assert_eq!(read("new")?, old);
+    // Not a mix of old and new data
+    COPIES.store(1, SeqCst);
+    assert!(adata.obsm()?.add("new", new.clone()).is_err());
+    assert!(open()?.obsm()?.keys()?.iter().all(|x| x != "new"));
+    COPIES.store(i64::MAX, SeqCst);
+    adata.obsm()?.add("new", new.clone())?;
+    assert_eq!(read("new")?, Some(new));
+    Ok(())
+}
+
 #[test]
 fn test_s3() -> Result<()> {
     let folder = Folder::new()?;
@@ -251,6 +301,58 @@ fn test_s3() -> Result<()> {
     assert_eq!(folder.count("a.zarr/obsm/pca/")?, 0);
     let adata = AnnData::<Zarr>::open(Zarr::open(path("a.zarr"))?)?;
     assert_eq!(adata.obsm()?.get_item::<Array2<f32>>("new")?.unwrap(), x);
+
+    // Replace: sparse has other objects than dense
+    let adata = AnnData::<Zarr>::open(Zarr::open_rw(path("a.zarr"))?)?;
+    let names = |start: &str| (0..300).map(|i| format!("{start}{i}")).collect();
+    let numbers = (0..300).collect_vec();
+    let table = df!("a" => &numbers, "b" => numbers.iter().map(|i| i % 7).collect_vec())?;
+    let sparse = to_sparse(&x);
+    adata.set_x(sparse.clone())?;
+    adata.set_obs(table.clone())?;
+    adata.set_obs_names(names("new"))?;
+    adata.obsm()?.add("table", table.clone())?;
+    adata.set_obs(table.select(["b"])?)?;
+    adata.set_obs_names(names("newer"))?;
+    // The chunks are of different types
+    let chunks = [ArrayData::from(x.clone()), sparse.into()];
+    let obsm = adata.obsm()?;
+    assert!(obsm.add_iter("new", chunks.clone().into_iter()).is_err());
+    assert!(obsm.add_iter("other", chunks.into_iter()).is_err());
+    let check = |adata: &AnnData<Zarr>, rows: &[usize]| -> Result<()> {
+        let picked = x.select(Axis(0), rows);
+        assert_eq!(
+            adata.x()?.read::<CsMatI<f32, i64, u64>>()?.unwrap(),
+            to_sparse(&picked)
+        );
+        let expected = rows.iter().map(|i| i32::try_from(i % 7).unwrap());
+        assert_eq!(adata.read_obs()?, df!("b" => expected.collect_vec())?);
+        let name = format!("newer{}", rows[1]);
+        assert_eq!(adata.obs_names()?.into_vec()[1], name);
+        let obsm = adata.obsm()?;
+        assert_eq!(obsm.get_item::<Array2<f32>>("new")?.unwrap(), picked);
+        let frame = obsm.get_item::<DataFrame>("table")?.unwrap();
+        assert_eq!((frame.height(), frame.width()), (rows.len(), 2));
+        assert_eq!(obsm.keys()?.len(), 2);
+        Ok(())
+    };
+    let open = || AnnData::<Zarr>::open(Zarr::open(path("a.zarr"))?);
+    check(&adata, &(0..300).collect_vec())?;
+    check(&open()?, &(0..300).collect_vec())?;
+    let rows = vec![5, 100, 299];
+    adata.subset([rows.clone().into(), SelectInfoElem::full()])?;
+    check(&adata, &rows)?;
+    check(&open()?, &rows)?;
+    for key in ["a.zarr/X/zarr.json", "a.zarr/X/indices/zarr.json"] {
+        assert!(folder.files.get(&StoreKey::new(key)?)?.is_some(), "{key}");
+    }
+    assert_eq!(folder.count("a.zarr/X/c/")?, 0);
+    let all = folder.files.list_prefix(&StorePrefix::new("a.zarr/")?)?;
+    assert!(!all.iter().any(|x| x.as_str().contains("partial")));
+
+    if std::env::var("ANNDATA_TEST_S3_URL").is_err() {
+        check_failed_copies(&adata, &path("a.zarr"))?;
+    }
 
     // Overwrite, other objects stay
     write(&path("a.zarr"), &x)?;

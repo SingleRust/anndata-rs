@@ -3,8 +3,8 @@ use std::{collections::HashMap, path::Path};
 use crate::{
     AnnData, AnnDataSet, ArrayElem, AxisArrays, Backend, Elem, ElemCollection, StackedArrayElem,
     StackedAxisArrays,
-    backend::DataType,
-    container::{ChunkedArrayElem, InnerDataFrameElem, StackedChunkedArrayElem, write_placeholder},
+    backend::{DataType, GroupOp, add},
+    container::{ChunkedArrayElem, InnerDataFrameElem, StackedChunkedArrayElem},
     data::*,
 };
 
@@ -657,20 +657,22 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
     fn set_x_from_iter<I: Iterator<Item = D>, D: ArrayChunk>(&self, iter: I) -> Result<()> {
         let mut obs_lock = self.n_obs.lock();
         let mut vars_lock = self.n_vars.lock();
-        self.del_x()?;
-        let new_elem = ArrayElem::try_from(ArrayChunk::write_by_chunk(iter, &self.file, "X")?)?;
-        let shape = new_elem.inner()?.shape().clone();
-
-        match obs_lock.try_set(shape[0]).and(vars_lock.try_set(shape[1])) {
-            Ok(()) => {
-                self.x.swap(&new_elem);
-                self.write_placeholders(shape[0], shape[1])
-            }
-            Err(e) => {
-                new_elem.clear()?;
-                Err(e)
-            }
+        let write = |group: &B::Group, name: &str| {
+            let container = D::write_by_chunk(iter, group, name)?;
+            let shape = ArrayData::get_shape(&container)?;
+            obs_lock.try_set(shape[0])?;
+            vars_lock.try_set(shape[1])?;
+            Ok(container)
+        };
+        let mut x = self.x.lock();
+        if let Some(x) = x.as_mut() {
+            x.replace_with(write)?;
+            x.drop_cached();
+        } else {
+            let new = add(&self.file.open_group("/")?, "X", write)?;
+            *x = ArrayElem::try_from(new)?.extract();
         }
+        self.write_placeholders(obs_lock.get(), vars_lock.get())
     }
 
     fn set_x<D: Into<ArrayData>>(&self, data: D) -> Result<()> {
@@ -684,10 +686,11 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
         self.n_vars.try_set(shape[1])?;
 
         if self.x.is_none() {
-            let new_elem = ArrayElem::try_from(data.write(&self.file, "X")?)?;
-            self.x.swap(&new_elem);
+            let write = |group: &B::Group, name: &str| data.write(group, name);
+            let new = add(&self.file.open_group("/")?, "X", write)?;
+            self.x.swap(&ArrayElem::try_from(new)?);
         } else {
-            self.x.inner()?.save(data)?;
+            self.x.inner()?.save(data, None)?;
         }
         self.write_placeholders(shape[0], shape[1])
     }
@@ -754,24 +757,24 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
 
     fn set_obs_names(&self, index: DataFrameIndex) -> Result<()> {
         self.n_obs.try_set(index.len())?;
-        if self.obs.is_none() {
-            let df = InnerDataFrameElem::new(&self.file, "obs", Some(index), &DataFrame::empty())?;
-            self.obs.insert(df);
-        } else {
-            self.obs.inner()?.set_index(index)?;
+        if !self.obs.is_none() {
+            return self.set_names(&self.obs, &self.obsm, index);
         }
-        self.update_obsm_index()
+        let names = Some(index.clone());
+        let new = InnerDataFrameElem::new(&self.file, "obs", names, &DataFrame::empty())?;
+        self.obs.insert(new);
+        self.set_frame_names(&self.obsm, &index)
     }
 
     fn set_var_names(&self, index: DataFrameIndex) -> Result<()> {
         self.n_vars.try_set(index.len())?;
-        if self.var.is_none() {
-            let df = InnerDataFrameElem::new(&self.file, "var", Some(index), &DataFrame::empty())?;
-            self.var.insert(df);
-        } else {
-            self.var.inner()?.set_index(index)?;
+        if !self.var.is_none() {
+            return self.set_names(&self.var, &self.varm, index);
         }
-        self.update_varm_index()
+        let names = Some(index.clone());
+        let new = InnerDataFrameElem::new(&self.file, "var", names, &DataFrame::empty())?;
+        self.var.insert(new);
+        self.set_frame_names(&self.varm, &index)
     }
 
     fn obs_ix<'a, I: IntoIterator<Item = &'a str>>(&self, names: I) -> Result<Vec<usize>> {
@@ -820,7 +823,7 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
             if self.obs.is_none() {
                 self.obs
                     .insert(InnerDataFrameElem::new(&self.file, "obs", None, &obs)?);
-                self.update_obsm_index()?;
+                self.set_frame_names(&self.obsm, &nrows.into())?;
             } else {
                 self.obs.inner()?.save(obs)?;
             }
@@ -835,7 +838,7 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
             if self.var.is_none() {
                 self.var
                     .insert(InnerDataFrameElem::new(&self.file, "var", None, &var)?);
-                self.update_varm_index()?;
+                self.set_frame_names(&self.varm, &nrows.into())?;
             } else {
                 self.var.inner()?.save(var)?;
             }
@@ -844,15 +847,13 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
     }
 
     fn del_obs(&self) -> Result<()> {
-        self.get_obs().clear()?;
-        write_placeholder::<B>(&self.file, "obs", self.n_obs.get())?;
-        self.update_obsm_index()
+        let n = self.n_obs.get();
+        self.delete_table("obs", &self.obs, &self.obsm, n)
     }
 
     fn del_var(&self) -> Result<()> {
-        self.get_var().clear()?;
-        write_placeholder::<B>(&self.file, "var", self.n_vars.get())?;
-        self.update_varm_index()
+        let n = self.n_vars.get();
+        self.delete_table("var", &self.var, &self.varm, n)
     }
 
     fn uns(&self) -> Result<Self::ElemCollectionRef<'_>> {

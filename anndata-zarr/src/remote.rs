@@ -718,6 +718,89 @@ impl RemoteStore {
     }
 }
 
+// Commits of drafts
+impl RemoteStore {
+    /// Copy the objects of `from` over those of `to`, and delete the others there except in
+    /// `keep`. All are prefixes that end with `/`.
+    pub(crate) fn replace(
+        &self,
+        from: &str,
+        to: &str,
+        keep: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let store = self.store()?;
+        let new = store.list_prefix(&StorePrefix::new(from)?)?;
+        let old = store.list_prefix(&StorePrefix::new(to)?)?;
+        let target = |x: &StoreKey| StoreKey::new(x.as_str().replacen(from, to, 1));
+        let targets = new.iter().map(target).collect::<Result<HashSet<_>, _>>()?;
+        let is_metadata = |x: &&StoreKey| {
+            let name = x.as_str().rsplit('/').next().unwrap_or_default();
+            name == "zarr.json" || name.starts_with(".z")
+        };
+        let (metadata, data): (Vec<_>, Vec<_>) = new.iter().partition(is_metadata);
+        let prefix = StorePrefix::new(to)?;
+        let copy = |keys: &[&StoreKey]| {
+            self.for_all(keys, |objects, key| async move {
+                let target = key.replacen(from, to, 1);
+                objects.copy(&Path::from(key), &Path::from(target)).await
+            })
+        };
+        let delete = |keys: &[&StoreKey]| {
+            let run = |objects: Arc<dyn ObjectStore>, key: String| async move {
+                objects.delete(&Path::from(key)).await
+            };
+            self.for_all(keys, run).map_err(|x| x.1)
+        };
+        let is_outdated = |x: &&StoreKey| {
+            !targets.contains(*x) && !keep.is_some_and(|keep| x.as_str().starts_with(keep))
+        };
+        let outdated: Vec<_> = old.iter().filter(is_outdated).collect();
+        // Without these there is no element: readers in between must not get a mix of
+        // old and new data
+        let is_own = |x: &&StoreKey| is_metadata(x) && !x.as_str()[to.len()..].contains('/');
+        let own: Vec<_> = old.iter().filter(is_own).collect();
+        let saved = own.iter().map(|x| store.get(x));
+        let saved = saved.collect::<Result<Vec<_>, _>>()?;
+        self.write(
+            |x| x.has_prefix(&prefix),
+            |_| {
+                delete(&own)?;
+                if let Err((n_copied, error)) = copy(&data) {
+                    // For example if the server does not support it
+                    if n_copied == 0 {
+                        for (key, value) in own.iter().zip(saved) {
+                            value.map_or(Ok(()), |value| store.set(key, value))?;
+                        }
+                    }
+                    return Err(error);
+                }
+                copy(&metadata).map_err(|x| x.1)?;
+                delete(&outdated)
+            },
+        )
+    }
+
+    /// Several at the same time. Returns after the last one. An error comes with how many
+    /// worked.
+    fn for_all<F: Future<Output = object_store::Result<()>> + Send>(
+        &self,
+        keys: &[&StoreKey],
+        run: impl Fn(Arc<dyn ObjectStore>, String) -> F,
+    ) -> Result<(), (usize, StorageError)> {
+        let tasks = keys.iter().map(|key| {
+            let task = run(self.shared.objects.clone(), key.as_str().to_owned());
+            async move {
+                let _permit = self.shared.requests.acquire().await;
+                task.await
+            }
+        });
+        let results = RUNTIME.block_on(futures::future::join_all(tasks));
+        let n_done = results.iter().filter(|x| x.is_ok()).count();
+        let result = results.into_iter().collect::<object_store::Result<()>>();
+        result.map_err(|x| (n_done, other(x)))
+    }
+}
+
 /// Contiguous rows to read, and which of them to keep.
 struct Piece {
     subset: ArraySubset,

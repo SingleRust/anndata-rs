@@ -5,15 +5,19 @@
 //! - Unnoticed: the same process opens the file again with the `hdf5` crate.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst, fence};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use anndata::backend::ScalarType;
 use hdf5::{Dataset, Location, LocationToken};
 
 #[cfg(unix)]
-use crate::direct::Found;
+use crate::{
+    direct::Found,
+    reserve::{Reserved, reserve},
+};
 
-static WRITABLE: Mutex<Vec<Arc<WritableFile>>> = Mutex::new(Vec::new());
+/// By id.
+static WRITABLE: Mutex<Vec<(u64, Weak<WritableFile>)>> = Mutex::new(Vec::new());
 
 /// Shared by all handles to a file.
 #[derive(Clone)]
@@ -32,12 +36,18 @@ struct WritableFile {
     /// Deletions, after which names can refer to something else.
     deletions: AtomicU64,
     datasets: Mutex<Vec<(LocationToken, Weak<DatasetState>)>>,
+    /// Held during a commit.
+    commits: Mutex<()>,
+    /// Dropped after the last handle.
+    #[cfg(unix)]
+    reserved: Mutex<Option<Reserved>>,
 }
 
 /// Shared by all writable handles to a dataset.
 pub(crate) struct DatasetState {
     file: FileState,
-    pub(crate) dtype: OnceLock<ScalarType>,
+    /// With the deletion count this is valid for, as addresses are reused.
+    dtype: Mutex<Option<(u64, ScalarType)>>,
     changes: Counter,
     #[cfg(unix)]
     pub(crate) found: Mutex<Found>,
@@ -128,7 +138,12 @@ impl FileState {
     pub(crate) fn of(location: &Location) -> Self {
         let find = || {
             let id = location.loc_info()?.fileno;
-            let known = |files: &[Arc<WritableFile>]| files.iter().find(|x| x.id == id).cloned();
+            let known = |files: &[(u64, Weak<WritableFile>)]| {
+                files
+                    .iter()
+                    .filter(|x| x.0 == id)
+                    .find_map(|x| x.1.upgrade())
+            };
             // First, as closing a file handle can write to the file.
             if let Some(file) = known(&lock(&WRITABLE)) {
                 return Ok(Some(file));
@@ -137,8 +152,7 @@ impl FileState {
                 return Ok(None);
             }
             let mut files = lock(&WRITABLE);
-            // Drop closed files, except exposed ones: their handles may still exist.
-            files.retain(|x| Arc::strong_count(x) > 1 || x.is_exposed.load(SeqCst));
+            files.retain(|x| x.1.strong_count() > 0);
             if let Some(file) = known(&files) {
                 return Ok(Some(file));
             }
@@ -147,7 +161,7 @@ impl FileState {
                 process: std::process::id(),
                 ..Default::default()
             });
-            files.push(file.clone());
+            files.push((id, Arc::downgrade(&file)));
             Ok(Some(file))
         };
         let unknown = |_: hdf5::Error| {
@@ -176,7 +190,7 @@ impl FileState {
         let new = || {
             Arc::new(DatasetState {
                 file,
-                dtype: OnceLock::new(),
+                dtype: Mutex::default(),
                 changes: Counter::default(),
                 #[cfg(unix)]
                 found: Mutex::default(),
@@ -187,7 +201,7 @@ impl FileState {
         };
         let Ok(token) = dataset.loc_info().map(|x| x.token) else {
             // Others would miss changes to it.
-            writable.is_exposed.store(true, SeqCst);
+            self.expose();
             return new();
         };
         let mut datasets = lock(&writable.datasets);
@@ -212,9 +226,65 @@ impl FileState {
 
     /// Call before giving out an HDF5 handle. Takes no lock.
     pub(crate) fn expose(&self) {
-        if let Some(file) = &self.writable {
-            file.is_exposed.store(true, SeqCst);
+        if let Some(file) = &self.writable
+            && !file.is_exposed.swap(true, SeqCst)
+        {
+            // Handles can outlive all states.
+            std::mem::forget(file.clone());
         }
+    }
+
+    /// Call before adding `bytes` to the file. After an error nothing may be written.
+    #[cfg(unix)]
+    pub(crate) fn reserve(&self, location: &Location, bytes: u64) -> anyhow::Result<()> {
+        match &self.writable {
+            Some(file) => reserve(&mut lock(&file.reserved), location, bytes),
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(not(unix))]
+    #[expect(clippy::unnecessary_wraps, reason = "same as on unix")]
+    pub(crate) fn reserve(&self, _: &Location, _: u64) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Call before HDF5 writes metadata: it writes the new size of the file before the file
+    /// has that size. Killed in between, the file would be unreadable.
+    #[cfg(unix)]
+    pub(crate) fn extend(&self, location: &Location) {
+        if let Some(file) = &self.writable
+            && let Some(reserved) = &*lock(&file.reserved)
+        {
+            reserved.extend(location);
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn extend(&self, _: &Location) {}
+
+    /// Call before closing a handle. With the last one HDF5 closes the file, so this writes
+    /// all changes in a safe order before.
+    pub(crate) fn before_close(&self, location: &Location) {
+        if let Some(file) = &self.writable
+            && Arc::strong_count(file) == 1
+            && file.process == std::process::id()
+            && file.changes.started.load(SeqCst) > 0
+        {
+            self.extend(location);
+            // Closing the file tries again and reports errors
+            if location.file().and_then(|x| x.flush()).is_ok() {
+                #[cfg(unix)]
+                if let Some(reserved) = &*lock(&file.reserved) {
+                    reserved.trim(location);
+                }
+            }
+        }
+    }
+
+    /// Only one commit at a time.
+    pub(crate) fn lock_commits(&self) -> Option<MutexGuard<'_, ()>> {
+        self.writable.as_ref().map(|x| lock(&x.commits))
     }
 
     /// Call before any change except to dataset contents.
@@ -267,6 +337,17 @@ impl WritableFile {
 impl DatasetState {
     pub(crate) fn file(&self) -> &FileState {
         &self.file
+    }
+
+    pub(crate) fn dtype(&self) -> Option<ScalarType> {
+        let (deletions, dtype) = (*lock(&self.dtype))?;
+        (self.file.deletions() == Some(deletions)).then_some(dtype)
+    }
+
+    /// `deletions`: from before the dataset was opened. A later count could include the deletion
+    /// of this dataset.
+    pub(crate) fn set_dtype(&self, deletions: u64, dtype: ScalarType) {
+        *lock(&self.dtype) = Some((deletions, dtype));
     }
 
     pub(crate) fn snapshot(&self) -> Option<Snapshot<'_>> {

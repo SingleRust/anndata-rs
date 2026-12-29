@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::backend::{
-    AttributeOp, Backend, BackendData, DataContainer, DatasetOp, GroupOp, IoError, ScalarType,
+    AttributeOp, Backend, BackendData, DataContainer, DatasetOp, Draft, GroupOp, ScalarType,
     run_isolated,
 };
 use crate::data::array::{
@@ -51,55 +51,64 @@ impl Writable for DataFrame {
         location: &G,
         name: &str,
     ) -> Result<DataContainer<B>> {
-        self.check()?;
-        let mut group = match location.open_group(name) {
-            Ok(group) => group,
-            Err(IoError::NotFound(_)) => location.new_group(name)?,
-            Err(e) => return Err(e.into()),
-        };
-        self.metadata().save(&mut group)?;
-
-        self.columns().iter().try_for_each(|x| {
-            write_column(x, &group, x.name())?;
-            anyhow::Ok(())
-        })?;
-
-        let mut container = DataContainer::Group(group);
-
-        // Create an index as the python anndata package enforce it. This is not used by this library
-        DataFrameIndex::from(self.height()).overwrite(&mut container)?;
-
-        Ok(container)
+        // Python needs an index
+        write_indexed(self, location, name, &self.height().into())
     }
 
-    /// Overwrite the data inplace.
-    fn overwrite<B: Backend>(&self, mut container: DataContainer<B>) -> Result<DataContainer<B>> {
-        self.check()?;
-        let index_name = container.get_attr::<String>("_index").ok();
-        for obj in container.as_group()?.list()? {
-            if Some(&obj) != index_name.as_ref() {
-                container.as_group()?.delete(&obj)?;
-            }
-        }
-        self.metadata().save(&mut container)?;
+    /// Keeps the index if it still fits.
+    fn stage<B: Backend>(&self, draft: &mut Draft<B>, old: &DataContainer<B>) -> Result<()> {
         let n = self.height();
-        match index_name {
-            Some(name) if n == 0 || n == index_len(&container, &name)? => {
-                if self.get_column_index(&name).is_some() {
-                    // Now the name of a column
-                    DataFrameIndex::read(&container)?.overwrite(&mut container)?;
-                }
+        let index_name = match old {
+            DataContainer::Group(group) => group.get_attr::<String>("_index").ok(),
+            _ => None,
+        };
+        let index_name = match index_name {
+            Some(name) if n == 0 || n == index_len(old, &name)? => name,
+            _ => {
+                let (group, name) = draft.replace(&old.path(), None)?;
+                return self.write(group, &name).map(drop);
             }
-            _ => DataFrameIndex::from(n).overwrite(&mut container)?,
+        };
+        if self.get_column_index(&index_name).is_some() {
+            // Now the name of a column
+            let index = DataFrameIndex::read(old)?;
+            let (group, name) = draft.replace(&old.path(), None)?;
+            return write_indexed(self, group, &name, &index).map(drop);
         }
-
-        self.columns().iter().try_for_each(|x| {
-            write_column(x, container.as_group()?, x.name())?;
-            anyhow::Ok(())
-        })?;
-
-        Ok(container)
+        let (group, name) = draft.replace(&old.path(), Some(index_name.clone()))?;
+        write_columns(self, group, &name, index_name).map(drop)
     }
+}
+
+/// Write the columns, without the index `index_name`.
+fn write_columns<B: Backend, G: GroupOp<B>>(
+    data: &DataFrame,
+    location: &G,
+    name: &str,
+    index_name: String,
+) -> Result<B::Group> {
+    data.check()?;
+    let mut group = location.new_group(name)?;
+    let mut metadata = data.metadata();
+    metadata.insert("_index", index_name.into());
+    metadata.save(&mut group)?;
+    for x in data.columns() {
+        write_column(x, &group, x.name())?;
+    }
+    Ok(group)
+}
+
+pub(crate) fn write_indexed<B: Backend, G: GroupOp<B>>(
+    data: &DataFrame,
+    location: &G,
+    name: &str,
+    index: &DataFrameIndex,
+) -> Result<DataContainer<B>> {
+    let columns = data.get_column_names();
+    let index_name = index.name_beside(|x| columns.iter().any(|name| name.as_str() == x));
+    let group = write_columns(data, location, name, index_name.clone())?;
+    index.write(&group, &index_name)?;
+    Ok(DataContainer::Group(group))
 }
 
 impl Readable for DataFrame {
@@ -316,23 +325,35 @@ impl DataFrameIndex {
         }
     }
 
-    /// Overwrite the index inplace.
-    pub(crate) fn overwrite<B: Backend>(&self, container: &mut DataContainer<B>) -> Result<()> {
-        if let Ok(index_name) = container.get_attr::<String>("_index") {
-            container.as_group()?.delete(&index_name)?;
-        }
-        let columns: Vec<String> = container.get_attr("column-order").unwrap_or_default();
+    /// The name to store it with, next to columns.
+    fn name_beside(&self, is_column: impl Fn(&str) -> bool) -> String {
         let mut name = self.index_name.clone();
-        if columns.contains(&name) {
+        if is_column(&name) {
             "_index".clone_into(&mut name);
         }
-        while columns.contains(&name) {
+        while is_column(&name) {
             name.push('_');
         }
-        container.new_attr("_index", name.clone())?;
-        let group = container.as_group()?;
+        name
+    }
+
+    /// Write it to `draft`, for the data frame `container`. After the commit, call
+    /// [`activate_index`] with the returned name.
+    pub(crate) fn stage<B: Backend>(
+        &self,
+        draft: &mut Draft<B>,
+        container: &DataContainer<B>,
+    ) -> Result<String> {
+        let columns: Vec<String> = container.get_attr("column-order").unwrap_or_default();
+        let name = self.name_beside(|x| columns.iter().any(|name| name == x));
+        let (group, draft_name) = draft.replace(&container.path().join(&name), None)?;
+        self.write(group, &draft_name)?;
+        Ok(name)
+    }
+
+    fn write<B: Backend, G: GroupOp<B>>(&self, group: &G, name: &str) -> Result<()> {
         let arr: Array1<String> = self.clone().into_iter().collect();
-        let mut data = arr.write(group, &name)?;
+        let mut data = arr.write(group, name)?;
         match &self.index {
             Index::List(_) => {
                 data.new_attr("index_type", "list")?;
@@ -405,6 +426,24 @@ where
 // Helper functions
 //-----------------------------------------------------------------------------
 
+/// Use the new index `name`, and delete the old one.
+pub(crate) fn activate_index<B: Backend>(
+    container: &mut DataContainer<B>,
+    name: &str,
+) -> Result<()> {
+    let old = container.get_attr::<String>("_index").ok();
+    if old.as_deref() == Some(name) {
+        return Ok(());
+    }
+    container.new_attr("_index", name)?;
+    let columns: Vec<String> = container.get_attr("column-order").unwrap_or_default();
+    let group = container.as_group()?;
+    match old {
+        Some(old) if !columns.contains(&old) && group.exists(&old)? => group.delete(&old),
+        _ => Ok(()),
+    }
+}
+
 fn index_len<B: Backend>(container: &DataContainer<B>, name: &str) -> Result<usize> {
     let (index, _) = DataContainer::<B>::open_values(container.as_group()?, name)?;
     Ok(index.shape()[0])
@@ -433,7 +472,7 @@ fn check_column(series: &Column) -> Result<()> {
     }
 }
 
-fn write_column<B: Backend, G: GroupOp<B>>(
+pub(crate) fn write_column<B: Backend, G: GroupOp<B>>(
     series: &Column,
     location: &G,
     name: &str,

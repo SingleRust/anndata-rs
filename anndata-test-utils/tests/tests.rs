@@ -383,6 +383,12 @@ fn test_refused_changes() {
 }
 
 #[test]
+fn test_failed_writes() {
+    utils::test_failed_writes::<H5>();
+    utils::test_failed_writes::<Zarr>();
+}
+
+#[test]
 fn test_index_column() {
     utils::test_index_column::<H5>();
     utils::test_index_column::<Zarr>();

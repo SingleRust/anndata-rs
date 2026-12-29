@@ -7,6 +7,7 @@ pub mod utils;
 
 pub use chunks::{ArrayChunk, MatrixBuilder};
 pub use dataframe::DataFrameIndex;
+pub(crate) use dataframe::{activate_index, write_column, write_indexed};
 pub use dense::{ArrayConvert, CategoricalArray, DynArray, DynCowArray, DynScalar};
 pub use slice::{SelectInfo, SelectInfoBounds, SelectInfoElem, SelectInfoElemBounds, Shape};
 pub use sparse::{CsrNonCanonical, DynCsrNonCanonical, DynIndSparseMatrix, DynSparseMatrix};

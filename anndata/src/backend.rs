@@ -1,16 +1,23 @@
 mod datatype;
+mod draft;
 mod memory;
 mod pool;
 use crate::data::{
     DynArray, SelectInfo, SelectInfoBounds, SelectInfoElem, SelectInfoElemBounds, Shape,
 };
 pub use datatype::{BackendData, DataType, ScalarType};
+pub use draft::{
+    Draft, DraftOp, Replacement, is_abandoned, is_draft_name, list_drafts, new_draft_name,
+    remove_abandoned, rename_if_exists, sibling,
+};
+pub(crate) use draft::{add, write_file};
 pub use memory::{MIN_HUGE_PAGES_BYTES, advise_huge_pages};
 pub(crate) use pool::run_on_elements;
 pub use pool::{PerProcess, run_isolated};
 
 use anyhow::{Result, bail, ensure};
 use core::fmt::{Debug, Formatter};
+use log::warn;
 use ndarray::{Array, CowArray, Dimension, Ix0, Ix1, IxDyn, arr0};
 use rayon::prelude::*;
 use serde::Deserialize;
@@ -145,6 +152,9 @@ pub trait Backend: 'static {
     /// Datasets store multi-dimensional arrays.
     type Dataset: DatasetOp<Self> + AttributeOp<Self> + Send + Sync;
 
+    /// New data that is not in its place yet.
+    type Draft: DraftOp<Self>;
+
     /// Create a new file at the given path.
     ///
     /// # Errors
@@ -165,6 +175,15 @@ pub trait Backend: 'static {
     ///
     /// Returns an error if the file does not exist or cannot be opened for writing.
     fn open_rw<P: AsRef<Path>>(path: P) -> Result<Self::Store>;
+
+    /// Called before a new file replaces the file or folder at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if [`new`](Self::new) would not replace it, or it is in use.
+    fn check_replaceable(_path: &Path) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub trait StoreOp<B: Backend + ?Sized> {
@@ -191,6 +210,18 @@ pub trait StoreOp<B: Backend + ?Sized> {
     fn is_read_only(&self) -> bool {
         false
     }
+
+    /// Start to replace data.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no place to write to.
+    fn new_draft(&self) -> Result<B::Draft>;
+
+    /// Whether drafts take no extra time, so that new data uses them too.
+    fn commits_by_renaming(&self) -> bool {
+        false
+    }
 }
 
 pub trait GroupOp<B: Backend + ?Sized> {
@@ -207,6 +238,27 @@ pub trait GroupOp<B: Backend + ?Sized> {
     ///
     /// Returns an error if the group cannot be created, e.g. `name` already exists.
     fn new_group(&self, name: &str) -> Result<B::Group>;
+
+    /// Create a group that is not part of the file. What is in it can be moved to this one
+    /// with [`GroupOp::adopt`], the rest is deleted with the group.
+    ///
+    /// `None` if the backend cannot do this.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the group cannot be created.
+    fn new_hidden_group(&self) -> Result<Option<B::Group>> {
+        Ok(None)
+    }
+
+    /// Move `name` from a hidden group to this group, all or nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the element cannot be moved.
+    fn adopt(&self, _hidden: &B::Group, _name: &str) -> Result<()> {
+        bail!("not supported by this backend")
+    }
 
     /// Open an existing group.
     ///
@@ -785,9 +837,13 @@ pub fn read_containers<B: Backend, T: Send>(
     run_isolated(|| {
         names
             .into_par_iter()
-            .map(|k| {
-                let v = f(DataContainer::open(group, &k)?)?;
-                Ok((k, v))
+            .filter_map(|k| match DataContainer::open(group, &k) {
+                // Without metadata this is not an element, for example after a failed write
+                Err(IoError::NotFound(_)) => {
+                    warn!("ignoring {}/{k}: no metadata", group.path().display());
+                    None
+                }
+                x => Some(x.map_err(Into::into).and_then(&f).map(|x| (k, x))),
             })
             .collect()
     })

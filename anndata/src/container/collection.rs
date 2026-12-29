@@ -1,7 +1,10 @@
 use crate::{
-    backend::{AttributeOp, Backend, DataContainer, DataType, GroupOp, IoError, read_containers},
+    backend::{
+        AttributeOp, Backend, DataContainer, DataType, Draft, GroupOp, IoError, add,
+        read_containers,
+    },
     container::{
-        base::{ArrayElem, Elem, Inner, Slot, StackedArrayElem},
+        base::{ArrayElem, Elem, Inner, InnerArrayElem, Slot, StackedArrayElem, write_array},
         write_placeholder,
     },
     data::*,
@@ -60,7 +63,8 @@ impl<B: Backend> InnerElemCollection<B> {
         match self.get_mut(key) {
             None => {
                 data.check()?;
-                let container = data.write(&self.container, key)?;
+                let write = |group: &B::Group, name: &str| data.write(group, name);
+                let container = add(&self.container, key, write)?;
                 self.insert(key.to_string(), container.try_into()?);
             }
             Some(elem) => elem.inner()?.save(data)?,
@@ -412,20 +416,12 @@ impl<B: Backend> InnerAxisArrays<B> {
         Ok((!index.is_empty()).then_some(index))
     }
 
-    /// Re-index the dataframes stored here with the current axis names.
-    pub(crate) fn update_index(&mut self) -> Result<()> {
-        let is_df = |x: &ArrayElem<B>| {
-            let x = x.lock();
-            x.as_ref().is_some_and(|x| x.dtype() == DataType::DataFrame)
-        };
-        if self.data.values().any(is_df)
-            && let Some(index) = self.axis_names()?
-        {
-            self.data
-                .values()
-                .try_for_each(|x| x.inner()?.set_index(&index))?;
-        }
-        Ok(())
+    /// The data frames stored here.
+    pub(crate) fn data_frames(&self) -> Result<Vec<Inner<'_, InnerArrayElem<B>>>> {
+        let elems = self.data.values().map(Slot::inner);
+        elems
+            .filter_ok(|x| x.dtype() == DataType::DataFrame)
+            .collect()
     }
 
     /// Write `obs` and `var` placeholders if they are missing. Call after adding an element,
@@ -445,45 +441,36 @@ impl<B: Backend> InnerAxisArrays<B> {
             .try_for_each(|(name, n)| write_placeholder::<B>(&store, name, *n))
     }
 
+    /// Without those that were lost in a failed change of a remote store.
+    fn find(&self, key: &str) -> Option<&ArrayElem<B>> {
+        let is_lost = |x: &ArrayElem<B>| {
+            x.lock()
+                .as_mut()
+                .is_some_and(|x| matches!(x.container(), DataContainer::Null))
+        };
+        self.get(key).filter(|x| !is_lost(x))
+    }
+
     pub fn add_data<D: Into<ArrayData>>(&mut self, key: &str, data: D) -> Result<()> {
         let data = data.into();
         data.check()?;
         // Check if the data is compatible with the current size
         let shape = data.shape();
         let is_df = matches!(data, ArrayData::DataFrame(_));
-        match self.axis {
-            Axis::Row => {
-                self.dim1()?.try_set(shape[0])?;
-            }
-            Axis::RowColumn => {
-                self.dim1()?.try_set(shape[0])?;
-                self.dim2()?.try_set(shape[1])?;
-            }
-            Axis::Pairwise => {
-                ensure!(
-                    shape[0] == shape[1],
-                    "expecting a square array, but receive a {shape:?} array"
-                );
-                self.dim1()?.try_set(shape[0])?;
-            }
-        }
+        self.accept_shape(&shape)?;
 
-        match self.get_mut(key) {
+        // A polars dataframe carries no index, so it gets the axis names.
+        let index = if is_df { self.axis_names()? } else { None };
+        let index = index.as_ref();
+        match self.find(key) {
             None => {
-                let container = data.write(&self.container, key)?;
-                let elem = container.try_into()?;
+                let write = |group: &B::Group, name: &str| write_array(&data, group, name, index);
+                let elem = add(&self.container, key, write)?.try_into()?;
                 self.insert(key.to_string(), elem);
             }
-            Some(elem) => elem.inner()?.save(data)?,
+            Some(elem) => elem.inner()?.save(data, index)?,
         }
-        self.write_placeholders(&shape)?;
-
-        // A polars dataframe carries no index, so stamp the axis names onto the
-        // one that was just written.
-        if is_df && let Some(index) = self.axis_names()? {
-            self.data[key].inner()?.set_index(&index)?;
-        }
-        Ok(())
+        self.write_placeholders(&shape)
     }
 
     pub fn add_data_from_iter<I, D>(&mut self, key: &str, data: I) -> Result<()>
@@ -491,28 +478,39 @@ impl<B: Backend> InnerAxisArrays<B> {
         I: Iterator<Item = D>,
         D: ArrayChunk,
     {
-        if let Some(elem) = self.get(key) {
-            elem.clear()?;
-        }
-        let elem = ArrayChunk::write_by_chunk(data, &self.container, key)
-            .with_context(|| format!("failed to write data to AxisArrays with key: '{key}'"))?;
-        let elem = ArrayElem::try_from(elem)?;
-
-        let shape = { elem.inner()?.shape().clone() };
-        let set_dim1 = || self.dim1()?.try_set(shape[0]);
-        let is_accepted = match self.axis {
-            Axis::RowColumn => set_dim1().and(self.dim2().and_then(|d| d.try_set(shape[1]))),
-            Axis::Pairwise if shape[0] != shape[1] => Err(anyhow!(
-                "expecting a square array, but receive a {shape:?} array"
-            )),
-            Axis::Row | Axis::Pairwise => set_dim1(),
+        let write = |group: &B::Group, name: &str| {
+            let container = D::write_by_chunk(data, group, name)
+                .with_context(|| format!("failed to write data to AxisArrays with key: '{key}'"))?;
+            self.accept_shape(&ArrayData::get_shape(&container)?)?;
+            Ok(container)
         };
-        if let Err(e) = is_accepted {
-            elem.clear()?;
-            bail!(e)
-        }
+        let elem = if let Some(elem) = self.find(key) {
+            let mut inner = elem.inner()?;
+            inner.replace_with(write)?;
+            inner.drop_cached();
+            drop(inner);
+            elem.clone()
+        } else {
+            ArrayElem::try_from(add(&self.container, key, write)?)?
+        };
+        let shape = elem.inner()?.shape().clone();
         self.insert(key.to_string(), elem);
         self.write_placeholders(&shape)
+    }
+
+    /// Check a new array, and set dimensions that are not known yet.
+    fn accept_shape(&self, shape: &Shape) -> Result<()> {
+        if let Axis::Pairwise = self.axis {
+            ensure!(
+                shape[0] == shape[1],
+                "expecting a square array, but receive a {shape:?} array"
+            );
+        }
+        self.dim1()?.try_set(shape[0])?;
+        if let Axis::RowColumn = self.axis {
+            self.dim2()?.try_set(shape[1])?;
+        }
+        Ok(())
     }
 
     pub fn remove_data(&mut self, key: &str) -> Result<()> {
@@ -523,52 +521,35 @@ impl<B: Backend> InnerAxisArrays<B> {
         Ok(())
     }
 
-    pub(crate) fn subset(&mut self, selection: &[&SelectInfoElem]) -> Result<()> {
-        match self.axis {
-            Axis::Row => {
-                if selection.len() != 1 {
-                    bail!("selection dimension must be 1 for row AxisArrays");
-                }
-                self.values()
-                    .try_for_each(|x| x.inner()?.subset_axis(0, selection[0]))?;
-
-                // We use try_lock here to avoid deadlock in case dim1 is shared with other structures.
-                if let Some(mut lock) = self.dim1()?.try_lock() {
-                    lock.set(SelectInfoElemBounds::new(selection[0], lock.get())?.len());
-                }
+    /// Write the selected part of each array to `draft`. Data frames get `index`.
+    /// Returns the arrays, and what their `finish_subset` needs after the commit.
+    pub(crate) fn stage_subset(
+        &self,
+        draft: &mut Draft<B>,
+        rows: &SelectInfoElem,
+        columns: &SelectInfoElem,
+        index: Option<&DataFrameIndex>,
+    ) -> Result<Vec<StagedArray<'_, B>>> {
+        let full = SelectInfoElem::full();
+        let mut staged = Vec::new();
+        for x in self.data.values() {
+            let x = x.inner()?;
+            let mut selection: SmallVec<[_; 3]> = smallvec![&full; x.shape().ndim()];
+            selection[0] = rows;
+            match self.axis {
+                Axis::Row => {}
+                Axis::RowColumn => selection[1] = columns,
+                Axis::Pairwise => selection[1] = rows,
             }
-            Axis::RowColumn => {
-                if selection.len() != 2 {
-                    bail!("selection dimension must be 2 for row/column AxisArrays");
-                }
-                self.values()
-                    .try_for_each(|x| x.inner()?.subset(selection))?;
-                if let Some(mut lock) = self.dim1()?.try_lock() {
-                    lock.set(SelectInfoElemBounds::new(selection[0], lock.get())?.len());
-                }
-                if let Some(mut lock) = self.dim2()?.try_lock() {
-                    lock.set(SelectInfoElemBounds::new(selection[1], lock.get())?.len());
-                }
-            }
-            Axis::Pairwise => {
-                if selection.len() != 1 {
-                    bail!("selection dimension must be 1 for pairwise AxisArrays");
-                }
-                self.values().try_for_each(|x| {
-                    let full = SelectInfoElem::full();
-                    let mut slice: SmallVec<[_; 3]> = smallvec![&full; x.inner()?.shape().ndim()];
-                    slice[0] = selection[0];
-                    slice[1] = selection[0];
-                    x.inner()?.subset(slice.as_slice())
-                })?;
-                if let Some(mut lock) = self.dim1()?.try_lock() {
-                    lock.set(SelectInfoElemBounds::new(selection[0], lock.get())?.len());
-                }
-            }
+            let cached = x.stage_subset(draft, &selection, index)?;
+            staged.push((x, cached));
         }
-        self.update_index()
+        Ok(staged)
     }
 }
+
+/// An array that is about to be replaced, and its new values if they were in memory.
+pub(crate) type StagedArray<'a, B> = (Inner<'a, InnerArrayElem<B>>, Option<ArrayData>);
 
 impl<B: Backend> InnerCollection for InnerAxisArrays<B> {
     fn is_empty(&self) -> bool {

@@ -211,9 +211,11 @@ fn check_unsaved_changes(path: &Path) {
         assert!(before == bytes(), "the file changed");
         // Locations are cached from here on.
         assert!(read(&adata) == expected);
-        assert!(before != bytes(), "nothing was unsaved");
     }
+    let before = bytes();
     adata.close().unwrap();
+    // The first bytes change always
+    assert!(before[96..] != bytes()[96..], "nothing was unsaved");
 
     let read_new = || read(&AnnData::<H5>::open(H5::open(path).unwrap()).unwrap()) == expected;
     in_fork("saved", read_new);

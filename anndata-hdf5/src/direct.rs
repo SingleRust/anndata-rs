@@ -1125,7 +1125,7 @@ fn stores_partial_chunks_unfiltered(dataset: &Dataset) -> Option<bool> {
 }
 
 /// Duplicate HDF5's descriptor: same file even if the path was replaced.
-fn duplicate_handle(file: &hdf5::File) -> Option<File> {
+pub(crate) fn duplicate_handle(file: &hdf5::File) -> Option<File> {
     let mut handle = std::ptr::null_mut();
     // SAFETY: open file, sec2 handles are descriptor pointers, caller holds the HDF5 lock.
     unsafe {

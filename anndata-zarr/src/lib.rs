@@ -1,3 +1,4 @@
+mod draft;
 mod local;
 mod pick;
 mod read_only;
@@ -7,6 +8,7 @@ use anndata::{
     backend::*,
     data::{DynArray, DynCowArray, SelectInfoBounds, SelectInfoElem, SelectInfoElemBounds, Shape},
 };
+pub use draft::ZarrDraft;
 
 use crate::{local::LocalStore, read_only::ReadOnly, remote::RemoteStore};
 use anndata::data::utils::to_usize;
@@ -90,19 +92,16 @@ impl Backend for Zarr {
     /// datasets contain arrays.
     type Dataset = ZarrDataset;
 
+    type Draft = ZarrDraft;
+
     /// Replaces an existing store or file, but no other folders.
     fn new<P: AsRef<Path>>(path: P) -> Result<Self::Store> {
         let remote = is_remote(path.as_ref());
         if !remote && path.as_ref().try_exists()? {
-            let metadata = std::fs::metadata(&path)?;
-            if metadata.is_file() {
+            Self::check_replaceable(path.as_ref())?;
+            if path.as_ref().is_file() {
                 std::fs::remove_file(&path)?;
             } else {
-                ensure!(
-                    is_store(path.as_ref()) || std::fs::read_dir(&path)?.next().is_none(),
-                    "{} is a folder with other files, not a zarr store",
-                    path.as_ref().display()
-                );
                 std::fs::remove_dir_all(&path)?;
             }
         }
@@ -120,7 +119,7 @@ impl Backend for Zarr {
 
     /// Opens a store as read-only, it must exist.
     fn open<P: AsRef<Path>>(path: P) -> Result<Self::Store> {
-        let mut store = ZarrStore::open_existing(path)?;
+        let mut store = ZarrStore::open_existing(path, false)?;
         store.inner = Arc::new(ReadOnly(store.inner));
         store.read_only = true;
         Ok(store)
@@ -128,7 +127,16 @@ impl Backend for Zarr {
 
     /// Opens a store as read/write, it must exist.
     fn open_rw<P: AsRef<Path>>(path: P) -> Result<Self::Store> {
-        ZarrStore::open_existing(path)
+        ZarrStore::open_existing(path, true)
+    }
+
+    fn check_replaceable(path: &Path) -> Result<()> {
+        ensure!(
+            path.is_file() || is_store(path) || std::fs::read_dir(path)?.next().is_none(),
+            "{} is a folder with other files, not a zarr store",
+            path.display()
+        );
+        Ok(())
     }
 }
 
@@ -234,7 +242,7 @@ impl ZarrStore {
 }
 
 impl ZarrStore {
-    fn open_existing<P: AsRef<Path>>(path: P) -> Result<Self> {
+    fn open_existing<P: AsRef<Path>>(path: P, is_writable: bool) -> Result<Self> {
         let path = path.as_ref();
         let store = Self::open(path)?;
         // Remote: see `check_exists`
@@ -243,6 +251,9 @@ impl ZarrStore {
             "no zarr store at {}",
             path.display()
         );
+        if store.remote.is_none() {
+            draft::finish(path, is_writable)?;
+        }
         Ok(store)
     }
 }
@@ -269,6 +280,14 @@ impl StoreOp<Zarr> for ZarrStore {
     fn is_read_only(&self) -> bool {
         self.read_only
     }
+
+    fn new_draft(&self) -> Result<ZarrDraft> {
+        ZarrDraft::new(self)
+    }
+
+    fn commits_by_renaming(&self) -> bool {
+        self.remote.is_none()
+    }
 }
 
 impl GroupOp<Zarr> for ZarrStore {
@@ -279,6 +298,7 @@ impl GroupOp<Zarr> for ZarrStore {
             .prefixes()
             .iter()
             .map(|x| x.as_str().trim_matches('/').to_string())
+            .filter(|x| !draft::is_draft(x))
             .collect())
     }
 

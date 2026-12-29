@@ -818,7 +818,7 @@ impl<B: Backend> AnnDataTrait for InnerAnnData<B> {
     fn set_obsm(&self, obsm: Option<HashMap<String, PyArrayData>>) -> Result<()> {
         let inner = lock(&self.adata)?;
         if let Some(o) = obsm {
-            check_names(&o, &inner.obs_names()?)?;
+            check_names(&o, || inner.obs_names())?;
             inner.set_obsm(o)?;
         } else {
             inner.del_obsm()?;
@@ -837,7 +837,7 @@ impl<B: Backend> AnnDataTrait for InnerAnnData<B> {
     fn set_varm(&self, varm: Option<HashMap<String, PyArrayData>>) -> Result<()> {
         let inner = lock(&self.adata)?;
         if let Some(v) = varm {
-            check_names(&v, &inner.var_names()?)?;
+            check_names(&v, || inner.var_names())?;
             inner.set_varm(v)?;
         } else {
             inner.del_varm()?;

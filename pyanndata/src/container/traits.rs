@@ -269,9 +269,7 @@ impl<B: Backend + 'static> AxisArrayTrait for AxisArrays<B> {
     }
 
     fn set(&self, key: &str, data: PyArrayData) -> Result<()> {
-        if let Some(names) = self.axis_names()? {
-            data.check_names(key, &names)?;
-        }
+        data.check_names(key, || self.axis_names())?;
         (&self).add::<ArrayData>(key, data.into())
     }
 

@@ -138,11 +138,11 @@ pub(crate) fn extract_table(ob: Bound<'_, PyAny>) -> PyResult<(DataFrame, Option
 /// Whether the data frames in `arrays` have these names, or none.
 pub(crate) fn check_names(
     arrays: &HashMap<String, PyArrayData>,
-    names: &DataFrameIndex,
-) -> PyResult<()> {
+    names: impl Fn() -> Result<DataFrameIndex>,
+) -> Result<()> {
     arrays
         .iter()
-        .try_for_each(|(key, x)| x.check_names(key, names))
+        .try_for_each(|(key, x)| x.check_names(key, || names().map(Some)))
 }
 
 /// Which file each row is for: the name of a column in `obs`, or a text for each row.

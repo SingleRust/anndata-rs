@@ -6,8 +6,7 @@
 //! - replaces one after another, so that others can read a mix of old and new data.
 
 use super::WRITE_BYTES;
-use anndata::backend::run_isolated;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use blosc_src::BLOSC_MAX_OVERHEAD;
 use bytemuck::Pod;
 use hdf5::{
@@ -22,8 +21,19 @@ use hdf5_sys::{
     h5p::{H5P_DEFAULT, H5Pfill_value_defined},
 };
 use ndarray::{ArrayView, Axis, IxDyn};
-use rayon::prelude::*;
-use std::{ffi::CStr, ops::Range, os::raw::c_int, panic::resume_unwind, thread};
+use std::{
+    collections::BTreeMap,
+    ffi::CStr,
+    ops::Range,
+    os::raw::c_int,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+        mpsc::channel,
+    },
+    thread,
+};
 
 unsafe extern "C" {
     // Missing in `hdf5_sys`
@@ -54,8 +64,8 @@ fn has_fill_value(dataset: &Dataset) -> Option<bool> {
 
 /// Smaller parts are written by HDF5.
 const MIN_BYTES: usize = 1 << 16;
-/// Compressed at once, while the batch before is written.
-const BATCH_BYTES: usize = 1 << 22;
+/// Compressed at once by a thread.
+const TASK_BYTES: usize = 1 << 18;
 /// Larger chunks are written by HDF5.
 const MAX_CHUNK_BYTES: usize = 1 << 26;
 
@@ -155,39 +165,27 @@ impl<'a> ChunkWriter<'a> {
         array: &ArrayView<'_, T, IxDyn>,
         start: usize,
     ) -> Result<()> {
-        let chunk_bytes = self.chunk.iter().product::<usize>() * size_of::<T>();
-        let per_batch = (BATCH_BYTES / chunk_bytes).max(1);
         let grid = self.grid(array.len_of(Axis(0)));
         let n_chunks = grid.iter().product::<usize>();
-        let compress = |first: usize, buffers: &mut Vec<Vec<u8>>| {
-            buffers.resize_with(per_batch.min(n_chunks - first), Vec::new);
-            run_isolated(|| {
-                let buffers = buffers.par_iter_mut().enumerate();
-                buffers.try_for_each_init(Vec::new, |scratch, (i, buffer)| {
-                    let data = self.gather(array, &position(&grid, first + i), scratch);
-                    let is_valid = self.codec.compress(data, buffer).is_some();
-                    ensure!(is_valid, "cannot compress a chunk");
-                    Ok(())
-                })
+        let chunk_bytes = self.chunk.iter().product::<usize>() * size_of::<T>();
+        let per_task = (TASK_BYTES / chunk_bytes).max(1);
+        let compress = |task: usize, scratch: &mut Vec<T>, chunks: &mut Chunks| {
+            chunks.clear();
+            let first = task * per_task;
+            (first..n_chunks.min(first + per_task)).try_for_each(|i| {
+                let data = self.gather(array, &position(&grid, i), scratch);
+                chunks.add(|out| self.codec.compress(data, out))
             })
         };
-        let (mut ready, mut next) = (Vec::new(), Vec::new());
-        if n_chunks > 0 {
-            compress(0, &mut ready)?;
-        }
-        for first in (0..n_chunks).step_by(per_batch) {
-            let following = first + per_batch;
-            thread::scope(|scope| {
-                let task = || compress(following, &mut next);
-                let compressing = (following < n_chunks).then(|| scope.spawn(task));
-                for (i, buffer) in ready.iter().enumerate() {
-                    self.write_chunk(&self.offset(&position(&grid, first + i), start), buffer)?;
-                }
-                compressing.map_or(Ok(()), |x| x.join().unwrap_or_else(|e| resume_unwind(e)))
-            })?;
-            std::mem::swap(&mut ready, &mut next);
-        }
-        Ok(())
+        let write = |task: usize, chunks: &Chunks| {
+            (task * per_task..)
+                .zip(chunks.iter())
+                .try_for_each(|(i, x)| {
+                    let offset = self.offset(&position(&grid, i), start);
+                    self.write_chunk(&offset, x)
+                })
+        };
+        in_order(n_chunks.div_ceil(per_task), compress, write)
     }
 
     /// The number of chunks along each axis.
@@ -266,6 +264,102 @@ impl<'a> ChunkWriter<'a> {
     }
 }
 
+/// Compressed chunks, one after another.
+#[derive(Default)]
+struct Chunks {
+    data: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl Chunks {
+    fn clear(&mut self) {
+        self.data.clear();
+        self.ends.clear();
+    }
+
+    /// `write` appends one.
+    fn add(&mut self, write: impl FnOnce(&mut Vec<u8>) -> Option<()>) -> Option<()> {
+        write(&mut self.data)?;
+        self.ends.push(self.data.len());
+        Some(())
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        let starts = [0].into_iter().chain(self.ends.iter().copied());
+        starts.zip(&self.ends).map(|(a, b)| &self.data[a..*b])
+    }
+}
+
+/// Prepare tasks in parallel, and write them in order in this thread.
+///
+/// - Its own threads: rayon could give this one other work, which waits for a lock held here.
+/// - Tasks begin in order, and only with an empty buffer. So the next one to write always has one.
+/// - This thread also prepares tasks if there is nothing to write.
+fn in_order<S: Default, B: Default + Send>(
+    n_tasks: usize,
+    prepare: impl Fn(usize, &mut S, &mut B) -> Option<()> + Sync,
+    write: impl Fn(usize, &B) -> Result<()>,
+) -> Result<()> {
+    let n_others = rayon::current_num_threads().min(n_tasks).saturating_sub(1);
+    let next = AtomicUsize::new(0);
+    let run = |scratch: &mut S, mut buffer: B| {
+        let i = next.fetch_add(1, Relaxed);
+        (i < n_tasks).then(|| {
+            let is_done = prepare(i, scratch, &mut buffer).is_some();
+            (i, is_done.then_some(buffer))
+        })
+    };
+    let (give, empty) = channel();
+    for _ in 0..=2 * n_others {
+        let _ = give.send(B::default());
+    }
+    let empty = Mutex::new(empty);
+    let wait_for_empty = || empty.lock().ok()?.recv().ok();
+    // The lock is held while others wait, but then there is none
+    let try_empty = || empty.try_lock().ok()?.try_recv().ok();
+
+    thread::scope(|scope| {
+        let (send, ready) = channel();
+        for _ in 0..n_others {
+            let send = send.clone();
+            let (run, wait_for_empty) = (&run, &wait_for_empty);
+            scope.spawn(move || {
+                let mut scratch = S::default();
+                while let Some(buffer) = wait_for_empty() {
+                    // This thread's panic must not leave the writer waiting
+                    let result = catch_unwind(AssertUnwindSafe(|| run(&mut scratch, buffer)));
+                    let result = result.unwrap_or(Some((n_tasks, None)));
+                    let Some(result) = result else {
+                        break;
+                    };
+                    if send.send(result).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(send);
+        // Threads stop when this is dropped
+        let give = give;
+        let (mut scratch, mut early) = (S::default(), BTreeMap::new());
+        for i in 0..n_tasks {
+            let buffer = loop {
+                if let Some(x) = early.remove(&i) {
+                    break x;
+                }
+                let done = ready.try_recv().ok();
+                let done = done.or_else(|| run(&mut scratch, try_empty()?));
+                let done = done.or_else(|| ready.recv().ok());
+                let (i, buffer) = done.context("no thread compresses")?;
+                early.insert(i, buffer.context("cannot compress a chunk")?);
+            };
+            write(i, &buffer)?;
+            let _ = give.send(buffer);
+        }
+        Ok(())
+    })
+}
+
 /// Of a chunk in a grid.
 fn position(grid: &[usize], mut i: usize) -> Vec<usize> {
     let mut position = vec![0; grid.len()];
@@ -277,43 +371,45 @@ fn position(grid: &[usize], mut i: usize) -> Vec<usize> {
 }
 
 impl Codec {
-    /// Can be larger than `data`: HDF5 would store that as it is.
+    /// Appends to `out`. Can be larger than `data`: HDF5 would store that as it is.
     fn compress<T: Pod>(self, data: &[T], out: &mut Vec<u8>) -> Option<()> {
         let item = size_of::<T>();
         let data: &[u8] = bytemuck::cast_slice(data);
-        out.clear();
         let size = match self {
-            // SAFETY: valid buffers with these sizes.
-            Self::Blosc(name, level, shuffle) => unsafe {
+            Self::Blosc(name, level, shuffle) => {
                 out.reserve(data.len() + BLOSC_MAX_OVERHEAD as usize);
-                let size = blosc_src::blosc_compress_ctx(
-                    level,
-                    shuffle,
-                    item,
-                    data.len(),
-                    data.as_ptr().cast(),
-                    out.as_mut_ptr().cast(),
-                    out.capacity(),
-                    name.as_ptr(),
-                    0,
-                    1,
-                );
+                let free = out.spare_capacity_mut();
+                // SAFETY: valid buffers with these sizes.
+                let size = unsafe {
+                    blosc_src::blosc_compress_ctx(
+                        level,
+                        shuffle,
+                        item,
+                        data.len(),
+                        data.as_ptr().cast(),
+                        free.as_mut_ptr().cast(),
+                        free.len(),
+                        name.as_ptr(),
+                        0,
+                        1,
+                    )
+                };
                 usize::try_from(size).ok().filter(|x| *x > 0)?
-            },
+            }
             Self::Deflate(level) => {
                 let len = data.len().try_into().ok()?;
                 // SAFETY: just a calculation.
                 let mut size = unsafe { libz_sys::compressBound(len) };
                 out.reserve(size.try_into().ok()?);
+                let free = out.spare_capacity_mut().as_mut_ptr().cast();
                 // SAFETY: as above.
-                let status = unsafe {
-                    libz_sys::compress2(out.as_mut_ptr(), &raw mut size, data.as_ptr(), len, level)
-                };
+                let status =
+                    unsafe { libz_sys::compress2(free, &raw mut size, data.as_ptr(), len, level) };
                 (status == libz_sys::Z_OK).then_some(usize::try_from(size).ok()?)?
             }
         };
         // SAFETY: written above.
-        unsafe { out.set_len(size) };
+        unsafe { out.set_len(out.len() + size) };
         Some(())
     }
 }
@@ -414,6 +510,58 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_in_order() {
+        use std::{cell::RefCell, thread::sleep, time::Duration};
+
+        let slow = |i: usize| sleep(Duration::from_micros(i as u64 * 7919 % 300));
+        for n_threads in [1, 2, 3, 16] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(n_threads);
+            let run = |n_tasks, bad_task: Option<usize>, bad_write: Option<usize>, panics| {
+                let written = RefCell::new(Vec::new());
+                let prepare = |i: usize, n_done: &mut usize, buffer: &mut Vec<usize>| {
+                    slow(i);
+                    *n_done += 1;
+                    buffer.clear();
+                    buffer.push(i);
+                    assert!(!panics || bad_task != Some(i), "expected");
+                    (bad_task != Some(i)).then_some(())
+                };
+                let result = in_order(n_tasks, prepare, |i, buffer: &Vec<usize>| {
+                    assert_eq!(buffer, &[i]);
+                    slow(i + 1);
+                    written.borrow_mut().push(i);
+                    ensure!(bad_write != Some(i), "full");
+                    Ok(())
+                });
+                (result, written.into_inner())
+            };
+            pool.build_scoped(rayon::ThreadBuilder::run, |pool| {
+                pool.install(|| {
+                    for n in [0, 1, 2, 5, 200] {
+                        let (result, written) = run(n, None, None, false);
+                        result.unwrap();
+                        assert!(written.into_iter().eq(0..n));
+                    }
+                    for bad in [0, 1, 50, 199] {
+                        let (result, written) = run(200, Some(bad), None, false);
+                        assert!(result.is_err());
+                        // Others can still be unfinished
+                        assert!(written.len() <= bad);
+                        assert!(written.iter().copied().eq(0..written.len()));
+                        let (result, written) = run(200, None, Some(bad), false);
+                        assert!(result.is_err());
+                        assert!(written.into_iter().eq(0..=bad));
+                    }
+                    // In one of the threads, also in this one
+                    let result = catch_unwind(AssertUnwindSafe(|| run(200, Some(77), None, true)));
+                    assert!(result.map_or(true, |x| x.0.is_err()));
+                });
+            })
+            .unwrap();
         }
     }
 

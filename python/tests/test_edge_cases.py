@@ -15,6 +15,7 @@ import numpy as np
 import pandas as pd
 import polars as pl
 import pytest
+from scipy import sparse
 
 from anndata_rs import AnnData, AnnDataSet, concat, get_write_options, read
 from anndata_rs import set_write_options as configure
@@ -509,3 +510,63 @@ def test_messages_do_not_block(tmp_path: Path) -> None:
     for x in threads:
         x.join(60)
     assert shapes == [(4, 3)] * 4
+
+
+@pytest.mark.parametrize("n", [3, 40_000])
+def test_order_in_memory(tmp_path, n):
+    """Arrays with gaps, in another order, or that belong to others. Large ones are copied in parallel."""
+    rng = np.random.default_rng(0)
+    x = rng.random((n, 60))
+    arrays = {
+        "c": x,
+        "fortran": np.asfortranarray(x),
+        "gaps": np.repeat(x, 2, axis=0)[::2],
+        "columns": np.repeat(x, 2, axis=1)[:, ::2],
+        "reversed": x[::-1][:, ::-1],
+        "read only": np.broadcast_to(x[:1], x.shape),
+        "bool": x > 0.5,
+        "small": (x * 100).astype("i1"),
+        "3d": np.asfortranarray(x.reshape(n, 6, 10)),
+    }
+    adata = AnnData(filename=str(tmp_path / "x.h5ad"), X=x)
+    for name, array in arrays.items():
+        adata.obsm[name] = array
+        array_found = adata.obsm[name]
+        assert array_found.dtype == array.dtype
+        np.testing.assert_array_equal(array_found, array, err_msg=name)
+
+
+@pytest.mark.parametrize("index", ["int32", "int64"])
+@pytest.mark.parametrize("kind", ["csr", "csc"])
+def test_sparse_with_gaps(tmp_path, kind, index):
+    """The arrays of a matrix can be parts of others. They stay as they are."""
+    x = sparse.random(3_000, 700, 0.8, kind, "f4", np.random.default_rng(0))
+    parts = [x.data, x.indices.astype(index), x.indptr.astype(index)]
+    whole = [np.repeat(part, 2) for part in parts]
+    before = [part.copy() for part in whole]
+    y = getattr(sparse, f"{kind}_matrix")(x.shape, dtype="f4")
+    y.data, y.indices, y.indptr = (part[::2] for part in whole)
+    adata = AnnData(filename=str(tmp_path / "x.h5ad"), X=y)
+    assert (adata.X[:] != x).nnz == 0
+    for part, expected in zip(whole, before, strict=True):
+        np.testing.assert_array_equal(part, expected)
+
+
+@pytest.mark.parametrize("n", [4, 5_000])
+@pytest.mark.parametrize("kind", ["csr", "csc"])
+def test_invalid_sparse(tmp_path, kind, n):
+    """Matrices with wrong indices are refused, wherever they are."""
+    create = getattr(sparse, f"{kind}_matrix")
+    adata = AnnData(filename=str(tmp_path / "x.h5ad"))
+    for at in (0, n // 2, n - 1):
+        for wrong in (-1, 6, 2**31 - 1):
+            indices = np.tile([1, 3, 5], n).astype("i4")
+            indices[3 * at + (0 if wrong < 0 else 2)] = wrong
+            shape = (n, 6) if kind == "csr" else (6, n)
+            x = create(shape, dtype="f4")
+            x.data = np.ones(n * 3, "f4")
+            x.indices, x.indptr = indices, np.arange(n + 1, dtype="i4") * 3
+            x.has_sorted_indices = x.has_canonical_format = True
+            with pytest.raises(ValueError, match=r"ind|range|sorted"):
+                adata.uns["x"] = x
+            assert "x" not in adata.uns

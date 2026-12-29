@@ -7,6 +7,7 @@ use pyo3_polars::PyDataFrame;
 pub use slice::{to_select_elem, to_select_info};
 
 use anndata::data::{ArrayData, Data, DataFrameIndex, DynScalar, Mapping};
+use anyhow::Result;
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 use std::{collections::HashMap, ops::Deref};
 
@@ -18,19 +19,27 @@ pub struct PyArrayData {
 
 impl PyArrayData {
     /// Data frames in `obsm` and `varm` have the names of `obs` and `var`.
+    /// These are only read if they are needed.
     ///
     /// # Errors
     ///
     /// Returns an error if the data has other names, or another order.
-    pub(crate) fn check_names(&self, key: &str, expected: &DataFrameIndex) -> PyResult<()> {
-        let is_same =
-            |names: &Vec<String>| expected.is_empty() || expected.clone().into_vec() == *names;
-        if self.names.as_ref().is_none_or(is_same) {
+    pub(crate) fn check_names(
+        &self,
+        key: &str,
+        expected: impl FnOnce() -> Result<Option<DataFrameIndex>>,
+    ) -> Result<()> {
+        let Some(names) = &self.names else {
+            return Ok(());
+        };
+        let expected = expected()?.filter(|x| !x.is_empty());
+        if expected.is_none_or(|x| x.into_vec() == *names) {
             return Ok(());
         }
         Err(PyValueError::new_err(format!(
             "the index of the data frame '{key}' does not match the names of the rows"
-        )))
+        ))
+        .into())
     }
 }
 

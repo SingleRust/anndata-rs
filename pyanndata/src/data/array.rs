@@ -1,14 +1,19 @@
-use anndata::data::{
-    CsrNonCanonical, DynArray, DynCsrNonCanonical, DynIndSparseMatrix, DynSparseMatrix,
+use anndata::{
+    backend::{MIN_HUGE_PAGES_BYTES, advise_huge_pages, run_isolated},
+    data::{CsrNonCanonical, DynArray, DynCsrNonCanonical, DynIndSparseMatrix, DynSparseMatrix},
 };
-use ndarray::{ArrayD, ArrayViewD};
-use numpy::{IntoPyArray, PyArrayMethods, PyReadonlyArrayDyn};
+use ndarray::{ArrayD, ArrayViewD, ShapeBuilder};
+use numpy::{IntoPyArray, PyReadonlyArrayDyn};
 use pyo3::{
     exceptions::{PyTypeError, PyValueError},
     prelude::*,
-    types::PyString,
+    types::{IntoPyDict, PyString},
 };
-use sprs::CsMatI;
+use rayon::prelude::*;
+use sprs::{
+    CompressedStorage::{CSC, CSR},
+    CsMatI, SpIndex,
+};
 
 macro_rules! proc_py_numeric {
     ($dtype:expr, $data:expr, $ty_anno:ident $(, $($gen:tt),*)?) => {
@@ -96,18 +101,113 @@ pub(super) fn to_array(ob: &Bound<'_, PyAny>) -> PyResult<DynArray> {
         let ty = ty.extract::<&str>()?;
         proc_py_numeric!(
             ty,
-            ob.extract::<PyReadonlyArrayDyn<_>>()?.to_owned_array(),
+            copy_array(&ob.extract::<PyReadonlyArrayDyn<_>>()?.as_array()),
             ArrayD
         )
     };
     Ok(arr)
 }
-fn astype<T: numpy::Element>(arr: &Bound<'_, PyAny>, dtype: &str) -> PyResult<Vec<T>> {
-    data_vec(&arr.call_method1("astype", (dtype,))?)
+
+fn astype<T: numpy::Element + Copy>(arr: &Bound<'_, PyAny>, dtype: &str) -> PyResult<Vec<T>> {
+    let kwargs = [("copy", false)].into_py_dict(arr.py())?;
+    data_vec(&arr.call_method("astype", (dtype,), Some(&kwargs))?)
 }
 
-fn data_vec<T: numpy::Element>(data: &Bound<'_, PyAny>) -> PyResult<Vec<T>> {
-    Ok(data.extract::<PyReadonlyArrayDyn<T>>()?.to_vec()?)
+fn data_vec<T: numpy::Element + Copy>(data: &Bound<'_, PyAny>) -> PyResult<Vec<T>> {
+    let data = data.extract::<PyReadonlyArrayDyn<T>>()?;
+    let data = data.as_array();
+    // `None`: with gaps, or in another order
+    Ok(data
+        .as_slice()
+        .map_or_else(|| data.iter().copied().collect(), copy_slice))
+}
+
+/// Keeps the order of the axes in memory.
+fn copy_array<T: Copy + Send + Sync>(data: &ArrayViewD<'_, T>) -> ArrayD<T> {
+    let shape = data.raw_dim();
+    let copy = if let Some(x) = data.as_slice() {
+        ArrayD::from_shape_vec(shape, copy_slice(x))
+    } else if let Some(x) = data.t().as_slice() {
+        ArrayD::from_shape_vec(shape.f(), copy_slice(x))
+    } else {
+        Ok(data.to_owned())
+    };
+    copy.expect("as many items as before")
+}
+
+/// Large ones in parallel.
+fn copy_slice<T: Copy + Send + Sync>(data: &[T]) -> Vec<T> {
+    const PART_BYTES: usize = 1 << 20;
+    if size_of_val(data) < MIN_HUGE_PAGES_BYTES {
+        return data.to_vec();
+    }
+    let mut copy = Vec::with_capacity(data.len());
+    let part = (PART_BYTES / size_of::<T>()).max(1);
+    let out = &mut copy.spare_capacity_mut()[..data.len()];
+    advise_huge_pages(out);
+    run_isolated(|| {
+        let parts = out.par_chunks_mut(part).zip(data.par_chunks(part));
+        parts.for_each(|(out, data)| {
+            for (out, x) in out.iter_mut().zip(data) {
+                out.write(*x);
+            }
+        });
+    });
+    // SAFETY: all written above.
+    unsafe { copy.set_len(data.len()) };
+    copy
+}
+
+fn new_sparse<T, I: SpIndex + Send + Sync>(
+    csr: bool,
+    shape: (usize, usize),
+    indptr: Vec<u64>,
+    indices: Vec<I>,
+    data: Vec<T>,
+) -> PyResult<CsMatI<T, I, u64>> {
+    let (outer, inner) = if csr { shape } else { (shape.1, shape.0) };
+    if data.len() == indices.len() && is_valid(outer, inner, &indptr, &indices) {
+        let order = if csr { CSR } else { CSC };
+        // SAFETY: checked above.
+        return Ok(unsafe { CsMatI::new_unchecked(order, shape, indptr, indices, data) });
+    }
+    // Usually to get the error
+    let matrix = if csr {
+        CsMatI::try_new(shape, indptr, indices, data)
+    } else {
+        CsMatI::try_new_csc(shape, indptr, indices, data)
+    };
+    matrix.map_err(|(.., e)| PyValueError::new_err(e.to_string()))
+}
+
+/// The checks of `sprs`, but in parallel.
+fn is_valid<I: SpIndex + Send + Sync>(
+    outer: usize,
+    inner: usize,
+    indptr: &[u64],
+    indices: &[I],
+) -> bool {
+    let Some(inner) = I::from(inner) else {
+        return false;
+    };
+    let is_sorted = |row: &[I]| row.windows(2).filter(|x| x[0] >= x[1]).count() == 0;
+    let is_valid_row = |range: &[u64]| {
+        let get = |x: u64| usize::try_from(x).ok();
+        let row = get(range[0]).zip(get(range[1]));
+        row.and_then(|(a, b)| indices.get(a..b))
+            .is_some_and(|row| match row {
+                [] => true,
+                [first, .., last] => *first >= I::zero() && *last < inner && is_sorted(row),
+                [only] => *only >= I::zero() && *only < inner,
+            })
+    };
+    indptr.len() == outer + 1
+        && indptr.first() == Some(&0)
+        && indptr.last() == Some(&(indices.len() as u64))
+        && run_isolated(|| {
+            let rows = indptr.par_windows(2).with_min_len(1 << 10);
+            rows.all(is_valid_row)
+        })
 }
 
 /// Convert a canonical scipy `csr_matrix` (`csr`) or `csc_matrix`.
@@ -133,15 +233,7 @@ pub(super) fn to_sparse(ob: &Bound<'_, PyAny>, csr: bool) -> PyResult<DynIndSpar
             let indices: Vec<$ix> = astype(&indices, $np_ix)?;
             let mat = proc_py_numeric!(
                 ty,
-                {
-                    let data = data_vec(&data)?;
-                    if csr {
-                        CsMatI::try_new(shape, indptr, indices, data)
-                    } else {
-                        CsMatI::try_new_csc(shape, indptr, indices, data)
-                    }
-                    .map_err(|(.., e)| PyValueError::new_err(e.to_string()))?
-                },
+                new_sparse(csr, shape, indptr, indices, data_vec(&data)?)?,
                 CsMatI,
                 $ix,
                 u64

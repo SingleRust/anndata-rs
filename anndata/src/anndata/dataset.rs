@@ -144,8 +144,22 @@ impl<B: Backend> AnnDataSet<B> {
         S: ToString,
         P: AsRef<Path>,
     {
-        let adatas: Vec<_> = data.into_iter().collect();
-        for (_, adata) in &adatas {
+        let adatas = data.into_iter().map(|(key, x)| (key.to_string(), x));
+        Self::from_open(&mut adatas.collect(), filename, add_key, use_absolute_path)
+    }
+
+    /// Like [`Self::new`], but if this fails, `adatas` still has the objects.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::new`].
+    pub fn from_open(
+        adatas: &mut Vec<(String, AnnData<B>)>,
+        filename: impl AsRef<Path>,
+        add_key: &str,
+        use_absolute_path: bool,
+    ) -> Result<Self> {
+        for (_, adata) in &*adatas {
             utils::check_output(&adata.filename(), filename.as_ref())?;
         }
         let mut annotation = AnnData::new(filename)?;
@@ -161,7 +175,6 @@ impl<B: Backend> AnnDataSet<B> {
 
         let mut n_obs = 0;
         let mut file_keys = Vec::new();
-        let mut files = Vec::new();
         let mut add_keys = Vec::new();
         let mut xs = Vec::new();
         let mut obs_names = Vec::new();
@@ -169,7 +182,7 @@ impl<B: Backend> AnnDataSet<B> {
         let mut obsm = Vec::new();
         let mut uns = Vec::new();
 
-        for (key, adata) in adatas {
+        for (key, adata) in &*adatas {
             ensure!(
                 adata.var_names()? == var_names,
                 "var_names mismatch when stacking AnnData objects"
@@ -185,9 +198,8 @@ impl<B: Backend> AnnDataSet<B> {
             obsm.push(adata.obsm.clone());
             uns.push(adata.uns.clone());
 
-            add_keys.extend(vec![key.to_string(); adata.n_obs()?]);
-            file_keys.push(key.to_string());
-            files.push(adata.file);
+            add_keys.extend(vec![key.clone(); adata.n_obs()?]);
+            file_keys.push(key.clone());
         }
 
         // Set OBS.
@@ -199,9 +211,9 @@ impl<B: Backend> AnnDataSet<B> {
         annotation.write_placeholders(n_obs, n_vars)?;
 
         // Set UNS. UNS includes children anndata locations and shared elements.
-        let filenames: Vec<_> = files
+        let filenames: Vec<_> = adatas
             .iter()
-            .map(|x| {
+            .map(|(_, x)| {
                 let mut filename = x.filename();
                 if use_absolute_path && !is_url(&filename) {
                     filename = std::fs::canonicalize(filename)?;
@@ -232,13 +244,16 @@ impl<B: Backend> AnnDataSet<B> {
             }
         }
 
+        let x = StackedArrayElem::new_optional(xs)?;
+        let obs = StackedDataFrame::new(obs)?;
+        let obsm = StackedAxisArrays::new(Axis::Row, &obsm)?;
         let anndatas = StackedAnnData {
-            files,
+            files: adatas.drain(..).map(|(_, x)| x.file).collect(),
             n_obs,
             n_vars,
-            x: StackedArrayElem::new_optional(xs)?,
-            obs: StackedDataFrame::new(obs)?,
-            obsm: StackedAxisArrays::new(Axis::Row, &obsm)?,
+            x,
+            obs,
+            obsm,
         };
 
         Ok(Self {
@@ -289,6 +304,7 @@ impl<B: Backend> AnnDataSet<B> {
             anndatas.n_vars = x.shape()[1];
             annotation.set_n_vars(anndatas.n_vars)?;
         }
+        anndatas.check_shape()?;
         Ok(Self {
             annotation,
             anndatas: Slot::new(anndatas),
@@ -504,6 +520,24 @@ impl<B: Backend> StackedAnnData<B> {
             obs: StackedDataFrame::new(obs)?,
             obsm: StackedAxisArrays::new(Axis::Row, &obsm)?,
         })
+    }
+
+    /// Whether the files still have the size that they had when the set was made.
+    fn check_shape(&self) -> Result<()> {
+        let x = self.x.as_ref().map(|x| x.shape());
+        let obs = (!self.obs.is_empty()).then(|| self.obs.height());
+        let obsm = self.obsm.data.values().map(|x| x.shape()[0]);
+        let n_obs = x.iter().map(|x| x[0]).chain(obs).chain(obsm);
+        for (axis, expected, found) in n_obs
+            .map(|n| ("rows", self.n_obs, n))
+            .chain(x.iter().map(|x| ("columns", self.n_vars, x[1])))
+        {
+            ensure!(
+                found == expected,
+                "the files of this data set were changed: they have {found} {axis}, not {expected}"
+            );
+        }
+        Ok(())
     }
 
     #[must_use]

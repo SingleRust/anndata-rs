@@ -99,8 +99,8 @@ pub trait Writable: Element {
     ///
     /// # Errors
     ///
-    /// Returns an error if the data has parts of unsupported types.
-    fn check(&self) -> Result<()> {
+    /// Returns an error if the data has parts with unsupported types or names.
+    fn check<B: Backend>(&self) -> Result<()> {
         Ok(())
     }
 
@@ -130,8 +130,8 @@ impl<T> Writable for &T
 where
     T: Writable,
 {
-    fn check(&self) -> Result<()> {
-        (*self).check()
+    fn check<B: Backend>(&self) -> Result<()> {
+        (*self).check::<B>()
     }
 
     fn write<B: Backend, G: GroupOp<B>>(

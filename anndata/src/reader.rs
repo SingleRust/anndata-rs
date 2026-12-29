@@ -1,10 +1,10 @@
 use crate::{AnnDataOp, ArrayData, data::ArrayChunk, data::array::DataFrameIndex};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use flate2::read::MultiGzDecoder;
 use itertools::{Itertools, izip, process_results};
 use sprs::{CsMatI, SpIndex};
-use std::ops::{Add, Neg, Range};
+use std::ops::Range;
 use std::panic::resume_unwind;
 use std::path::Path;
 use std::str::FromStr;
@@ -109,7 +109,7 @@ impl MMReader {
         // Mirrored entries belong to other rows, so symmetric matrices are read as a whole.
         if !self.sorted || header.symmetry != SymmetryMode::General {
             let parts = parts.collect::<Result<Vec<_>, _>>()?;
-            return output.set_x(to_csr(0..header.rows, header.cols, parts));
+            return output.set_x(to_csr(0..header.rows, header.cols, parts)?);
         }
 
         let mut part = Entries::default();
@@ -133,7 +133,7 @@ impl MMReader {
             if let Some(row) = block.rows.iter().find(|x| x.index() < rows.start) {
                 bail!("MatrixMarket row {} is out of order", row.index() + 1);
             }
-            anyhow::Ok(to_csr(rows, header.cols, vec![block]))
+            to_csr(rows, header.cols, vec![block])
         });
         // the writer gets an iterator that stops at the first error, which is then returned
         process_results(blocks, |blocks| output.set_x_from_iter(blocks))?
@@ -243,13 +243,29 @@ pub(crate) enum SymmetryMode {
 }
 
 /// Values of the matrix.
-trait Value:
-    Copy + Default + FromStr + num::One + Add<Output = Self> + Neg<Output = Self> + Send + Sync
-{
+trait Value: Copy + Default + FromStr + num::One + Send + Sync {
+    /// `None` if the result is too large.
+    fn add(self, other: Self) -> Option<Self>;
+    fn neg(self) -> Option<Self>;
 }
 
-impl Value for i64 {}
-impl Value for f64 {}
+impl Value for i64 {
+    fn add(self, other: Self) -> Option<Self> {
+        self.checked_add(other)
+    }
+    fn neg(self) -> Option<Self> {
+        self.checked_neg()
+    }
+}
+
+impl Value for f64 {
+    fn add(self, other: Self) -> Option<Self> {
+        Some(self + other)
+    }
+    fn neg(self) -> Option<Self> {
+        Some(-self)
+    }
+}
 
 struct Header {
     data_type: DataType,
@@ -337,7 +353,7 @@ impl<T: Value, I: SpIndex> Entries<T, I> {
         match header.symmetry {
             SymmetryMode::General => {}
             SymmetryMode::SkewSymmetric if row == col => return None,
-            SymmetryMode::SkewSymmetric => self.push(col, row, -value),
+            SymmetryMode::SkewSymmetric => self.push(col, row, value.neg()?),
             _ if row == col => {}
             SymmetryMode::Symmetric | SymmetryMode::Hermitian => self.push(col, row, value),
         }
@@ -475,12 +491,23 @@ fn split_lines(mut text: &[u8], size: usize) -> impl Iterator<Item = &[u8]> {
 }
 
 /// Build the matrix of some rows. Duplicates are summed.
-fn to_csr<T, I>(rows: Range<usize>, n_cols: usize, parts: Vec<Entries<T, I>>) -> CsMatI<T, I, u64>
+fn to_csr<T, I>(
+    rows: Range<usize>,
+    n_cols: usize,
+    parts: Vec<Entries<T, I>>,
+) -> Result<CsMatI<T, I, u64>>
 where
     T: Value,
     I: SpIndex,
 {
-    let mut offsets = vec![0; rows.len() + 1];
+    // The header can have any number
+    let mut offsets = Vec::new();
+    let too_large = || format!("no memory for a matrix with {} rows", rows.len());
+    let n_offsets = rows.len().checked_add(1).with_context(too_large)?;
+    offsets
+        .try_reserve_exact(n_offsets)
+        .with_context(too_large)?;
+    offsets.resize(n_offsets, 0);
     for row in parts.iter().flat_map(|x| &x.rows) {
         offsets[row.index() - rows.start + 1] += 1;
     }
@@ -533,7 +560,8 @@ where
             let first = n;
             for i in start..*end {
                 if n > first && cols[n - 1] == cols[i] {
-                    values[n - 1] = values[n - 1] + values[i];
+                    let sum = values[n - 1].add(values[i]);
+                    values[n - 1] = sum.context("the sum of duplicate entries is too large")?;
                 } else {
                     (cols[n], values[n]) = (cols[i], values[i]);
                     n += 1;
@@ -545,7 +573,7 @@ where
         values.truncate(n);
     }
     let offsets = offsets.into_iter().map(|x| x as u64).collect();
-    CsMatI::new((rows.len(), n_cols), offsets, cols, values)
+    Ok(CsMatI::new((rows.len(), n_cols), offsets, cols, values))
 }
 
 /// Some rows of the matrix, filled by one thread.
@@ -627,15 +655,32 @@ fn parse_header(header: &str) -> Result<(SymmetryMode, DataType), IoError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ops::Add;
 
-    fn read<T: Value>(mtx: &str) -> Result<CsMatI<T, i32, u64>, IoError> {
+    fn read<T: Value>(mtx: &str) -> Result<CsMatI<T, i32, u64>> {
         let mut reader = mtx.as_bytes();
         let header = Header::read(&mut reader)?;
         let parts = Parts::new(&mut reader, &header)?.collect::<Result<_, _>>()?;
-        Ok(to_csr(0..header.rows, header.cols, parts))
+        to_csr(0..header.rows, header.cols, parts)
     }
 
-    fn csr<T: Value>(n: usize, entries: &[(i32, i32, T)]) -> CsMatI<T, i32, u64> {
+    #[test]
+    fn test_too_large() {
+        let mtx = |header: &str, body: &str| {
+            format!("%%MatrixMarket matrix coordinate integer {header}\n{body}")
+        };
+        let error = |mtx: &str| read::<i64>(mtx).unwrap_err().to_string();
+        for rows in ["100000000000000", "18446744073709551615"] {
+            let error = error(&mtx("general", &format!("{rows} 5 1\n1 1 1\n")));
+            assert!(error.contains("no memory"), "{error}");
+        }
+        let (max, min) = (i64::MAX, i64::MIN);
+        let sum = mtx("general", &format!("2 2 2\n1 1 {max}\n1 1 1\n"));
+        assert!(error(&sum).contains("too large"));
+        error(&mtx("skew-symmetric", &format!("2 2 1\n2 1 {min}\n")));
+    }
+
+    fn csr<T: Value + Add<Output = T>>(n: usize, entries: &[(i32, i32, T)]) -> CsMatI<T, i32, u64> {
         let mut matrix = sprs::TriMatI::new((n, n));
         for (row, col, value) in entries {
             matrix.add_triplet(row.index(), col.index(), *value);
@@ -674,6 +719,11 @@ mod tests {
         );
     }
 
+    fn is_bad(result: Result<CsMatI<f64, i32, u64>>) -> bool {
+        let error = result.unwrap_err();
+        matches!(error.downcast_ref(), Some(BadMatrixMarketFile))
+    }
+
     #[test]
     fn reject_bad_mtx() {
         for bad in [
@@ -700,14 +750,11 @@ mod tests {
             "skew-symmetric\n2 2 1\n1 1 1.0\n",
         ] {
             let mtx = format!("%%MatrixMarket matrix coordinate real {bad}");
-            assert!(
-                matches!(read::<f64>(&mtx), Err(BadMatrixMarketFile)),
-                "{bad}"
-            );
+            assert!(is_bad(read(&mtx)), "{bad}");
         }
         // the spec forbids skew-symmetric pattern matrices
         let bad = "%%MatrixMarket matrix coordinate pattern skew-symmetric\n2 2 1\n2 1\n";
-        assert!(matches!(read::<f64>(bad), Err(BadMatrixMarketFile)));
+        assert!(is_bad(read(bad)));
     }
 
     /// Lines at any position relative to the text parts.

@@ -550,9 +550,11 @@ pub fn test_corrupt_sparse_full_read<B: Backend>() {
                     .read::<CsMatI<i64, i32, u64>>()
                     .map(|_| ())
             });
-            assert!(
-                result.is_err(),
-                "corrupt sparse fixture should fail: {name}"
+            // There is no type for unsorted CSC, so reading sorts it
+            assert_eq!(
+                result.is_ok(),
+                name == "csc_unsorted_indices",
+                "{name}: {result:?}"
             );
 
             // `ArrayData` falls back to non-canonical CSR, which may only have unsorted indices
@@ -560,7 +562,7 @@ pub fn test_corrupt_sparse_full_read<B: Backend>() {
                 .and_then(|adata| adata.x().unwrap().read::<ArrayData>().map(|_| ()));
             assert_eq!(
                 result.is_ok(),
-                name == "csr_unsorted_indices",
+                name.ends_with("_unsorted_indices"),
                 "{name}: {result:?}"
             );
         }

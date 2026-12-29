@@ -31,7 +31,8 @@ use ndarray::{Array, Dimension, IxDyn};
 use rayon::prelude::*;
 
 use crate::{
-    journal,
+    compress::stores_partial_chunks_unfiltered,
+    driver,
     state::{DatasetState, Snapshot},
 };
 
@@ -457,7 +458,7 @@ impl Source {
         let file = dataset.file().ok()?;
         let access = file.access_plist().ok()?;
         let has_descriptor =
-            || journal::is_used_for(&file) || matches!(access.get_driver(), Ok(FileDriver::Sec2));
+            || driver::is_used_for(&file) || matches!(access.get_driver(), Ok(FileDriver::Sec2));
         if file.userblock() != 0 || !has_descriptor() {
             return None;
         }
@@ -679,7 +680,13 @@ impl Chunks {
             .zip(&chunk)
             .map(|(&n, &c)| n.div_ceil(c))
             .collect();
-        let n_chunks = grid_shape.iter().product();
+        // Unwritten chunks have no location, and shapes can be damaged
+        let n_chunks = grid_shape
+            .iter()
+            .try_fold(1_usize, |a, b| a.checked_mul(*b))?;
+        if dataset.num_chunks()? != n_chunks {
+            return None;
+        }
         let mut slots: Vec<Option<Location>> = vec![None; n_chunks];
         let mut valid = true;
         dataset
@@ -702,7 +709,6 @@ impl Chunks {
                 0
             })
             .ok()?;
-        // Unwritten chunks have no location.
         let locations = slots.into_iter().collect::<Option<Vec<_>>>()?;
         if !valid {
             return None;
@@ -1118,15 +1124,6 @@ fn blosc_decompress(data: &[u8], out: &mut [MaybeUninit<u8>]) -> Option<()> {
         blosc_src::blosc_decompress_ctx(data.as_ptr().cast(), out.as_mut_ptr().cast(), n, 1)
     };
     (usize::try_from(written) == Ok(n)).then_some(())
-}
-
-/// Whether partial edge chunks skip the filters. Not in their filter mask.
-fn stores_partial_chunks_unfiltered(dataset: &Dataset) -> Option<bool> {
-    let plist = dataset.create_plist().ok()?;
-    let mut options = 0;
-    // SAFETY: `plist` is a live property list.
-    let status = unsafe { hdf5_sys::h5p::H5Pget_chunk_opts(plist.id(), &raw mut options) };
-    (status >= 0).then_some(options != 0)
 }
 
 /// Duplicate HDF5's descriptor: same file even if the path was replaced.

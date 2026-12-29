@@ -13,7 +13,7 @@ use crate::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use itertools::Itertools;
 use log::warn;
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::{Mutex, MutexGuard, ReentrantMutex, ReentrantMutexGuard};
 use smallvec::{SmallVec, smallvec};
 use std::{
     collections::{HashMap, HashSet},
@@ -62,7 +62,7 @@ impl<B: Backend> InnerElemCollection<B> {
     pub fn add_data(&mut self, key: &str, data: Data) -> Result<()> {
         match self.get_mut(key) {
             None => {
-                data.check()?;
+                data.check::<B>()?;
                 let write = |group: &B::Group, name: &str| data.write(group, name);
                 let container = add(&self.container, key, write)?;
                 self.insert(key.to_string(), container.try_into()?);
@@ -78,6 +78,74 @@ impl<B: Backend> InnerElemCollection<B> {
             self.remove(key);
         }
         Ok(())
+    }
+}
+
+impl<B: Backend> ElemCollection<B> {
+    /// Copy all elements to a new file. Data frames keep their row names and categories.
+    pub(crate) fn copy_to<O: Backend>(&self, to: &ElemCollection<O>) -> Result<()> {
+        let elems = self.lock();
+        for (name, elem) in elems.iter().flat_map(|x| x.iter()) {
+            let elem = elem.inner()?;
+            let mut to = to.inner_or_init()?;
+            let write = |group: &O::Group, name: &str| copy_elem(&elem.container, group, name);
+            let new = add(&to.container, name, write)?;
+            to.insert(name.clone(), new.try_into()?);
+        }
+        Ok(())
+    }
+
+    /// The data frames, also those in dictionaries, with the names that lead to them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if one cannot be read.
+    pub fn tables(&self) -> Result<Vec<(Vec<String>, Table)>> {
+        fn find<B: Backend>(
+            elem: &DataContainer<B>,
+            path: &[String],
+            found: &mut Vec<(Vec<String>, Table)>,
+        ) -> Result<()> {
+            match elem.encoding_type()? {
+                DataType::DataFrame => found.push((path.to_vec(), Table::read(elem)?)),
+                DataType::Mapping => {
+                    for (name, x) in read_containers::<B, _>(elem.as_group()?, Ok)? {
+                        find(&x, &[path, &[name]].concat(), found)?;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        let mut found = Vec::new();
+        for (name, elem) in self.lock().iter().flat_map(|x| x.iter()) {
+            find(
+                &elem.inner()?.container,
+                std::slice::from_ref(name),
+                &mut found,
+            )?;
+        }
+        Ok(found)
+    }
+}
+
+fn copy_elem<B: Backend, O: Backend, G: GroupOp<O>>(
+    from: &DataContainer<B>,
+    to: &G,
+    name: &str,
+) -> Result<DataContainer<O>> {
+    match from.encoding_type()? {
+        DataType::DataFrame => Table::read(from)?.write(to, name),
+        DataType::Mapping => {
+            O::check_name(name)?;
+            let mut group = to.new_group(name)?;
+            MAPPING_ENCODING.save(&mut group)?;
+            for (name, x) in read_containers::<B, _>(from.as_group()?, Ok)? {
+                copy_elem(&x, &group, &name)?;
+            }
+            Ok(DataContainer::Group(group))
+        }
+        _ => Data::read(from)?.write(to, name),
     }
 }
 
@@ -104,7 +172,12 @@ pub struct Collection<T> {
     slot: Slot<T>,
     /// Shared by all clones, so closing the file stops every one from re-creating the group.
     init: Slot<Init<T>>,
+    changes: Changes,
 }
+
+/// Held during each change of an [`AnnData`](crate::AnnData).
+/// Comes before all other locks, so changes can take these in any order.
+pub(crate) type Changes = Arc<ReentrantMutex<()>>;
 
 pub type ElemCollection<B> = Collection<InnerElemCollection<B>>;
 pub type AxisArrays<B> = Collection<InnerAxisArrays<B>>;
@@ -120,6 +193,7 @@ impl<T> Clone for Collection<T> {
         Self {
             slot: self.slot.clone(),
             init: self.init.clone(),
+            changes: self.changes.clone(),
         }
     }
 }
@@ -144,13 +218,19 @@ impl<T: InnerCollection> Collection<T> {
         Self {
             slot,
             init: Slot::none(),
+            changes: Changes::default(),
         }
     }
 
     /// Make the first write create the group with `init` while the collection is empty.
-    pub(crate) fn with_init(self, init: Init<T>) -> Self {
+    pub(crate) fn with_init(mut self, init: Init<T>, changes: &Changes) -> Self {
         self.init.insert(init);
+        self.changes = changes.clone();
         self
+    }
+
+    pub(crate) fn lock_changes(&self) -> ReentrantMutexGuard<'_, ()> {
+        self.changes.lock()
     }
 
     /// Lock the collection for reading. `None` if it is empty.
@@ -196,6 +276,7 @@ impl<T: InnerCollection> Collection<T> {
     ///
     /// Returns an error if the backend fails to delete the group.
     pub fn clear(&self) -> Result<()> {
+        let _changes = self.lock_changes();
         let mut slot = self.slot.lock();
         if let Some(x) = slot.as_ref() {
             x.delete()?;
@@ -236,6 +317,22 @@ pub enum Axis {
     Row,       // Can perform row-wise operations.
     RowColumn, // Can perform row-wise and/or column-wise operations.
     Pairwise,  // Operations are carried out on both rows and columns at the same time.
+}
+
+impl Axis {
+    /// Whether an array can be used with it.
+    fn check(self, shape: &Shape) -> Result<()> {
+        let n_dims = if self == Axis::Row { 1 } else { 2 };
+        ensure!(
+            shape.ndim() >= n_dims,
+            "expecting an array with at least {n_dims} dimensions, but receive a {shape:?} array"
+        );
+        ensure!(
+            self != Axis::Pairwise || shape[0] == shape[1],
+            "expecting a square array, but receive a {shape:?} array"
+        );
+        Ok(())
+    }
 }
 
 /// Nullable dimension. None means that the dimension is not set.
@@ -279,6 +376,15 @@ impl Dim {
     pub fn try_set(&self, n: usize) -> Result<()> {
         self.lock().try_set(n)
     }
+
+    /// Whether [`try_set`](Self::try_set) would work.
+    pub(crate) fn check(&self, n: usize) -> Result<()> {
+        self.lock().check(n)
+    }
+
+    pub(crate) fn set(&self, n: usize) {
+        self.lock().set(n);
+    }
 }
 
 impl Display for Dim {
@@ -303,12 +409,17 @@ impl DimLock<'_> {
     }
 
     pub fn try_set(&mut self, n: usize) -> Result<()> {
+        self.check(n)?;
+        *self.0 = Some(n);
+        Ok(())
+    }
+
+    fn check(&self, n: usize) -> Result<()> {
         if let Some(old) = *self.0
             && old != n
         {
             bail!("dimension cannot be changed from {old} to {n}");
         }
-        *self.0 = Some(n);
         Ok(())
     }
 
@@ -453,11 +564,11 @@ impl<B: Backend> InnerAxisArrays<B> {
 
     pub fn add_data<D: Into<ArrayData>>(&mut self, key: &str, data: D) -> Result<()> {
         let data = data.into();
-        data.check()?;
+        data.check::<B>()?;
         // Check if the data is compatible with the current size
         let shape = data.shape();
         let is_df = matches!(data, ArrayData::DataFrame(_));
-        self.accept_shape(&shape)?;
+        self.check_shape(&shape)?;
 
         // A polars dataframe carries no index, so it gets the axis names.
         let index = if is_df { self.axis_names()? } else { None };
@@ -470,47 +581,26 @@ impl<B: Backend> InnerAxisArrays<B> {
             }
             Some(elem) => elem.inner()?.save(data, index)?,
         }
-        self.write_placeholders(&shape)
+        self.finish_add(&shape)
     }
 
-    pub fn add_data_from_iter<I, D>(&mut self, key: &str, data: I) -> Result<()>
-    where
-        I: Iterator<Item = D>,
-        D: ArrayChunk,
-    {
-        let write = |group: &B::Group, name: &str| {
-            let container = D::write_by_chunk(data, group, name)
-                .with_context(|| format!("failed to write data to AxisArrays with key: '{key}'"))?;
-            self.accept_shape(&ArrayData::get_shape(&container)?)?;
-            Ok(container)
-        };
-        let elem = if let Some(elem) = self.find(key) {
-            let mut inner = elem.inner()?;
-            inner.replace_with(write)?;
-            inner.drop_cached();
-            drop(inner);
-            elem.clone()
-        } else {
-            ArrayElem::try_from(add(&self.container, key, write)?)?
-        };
-        let shape = elem.inner()?.shape().clone();
-        self.insert(key.to_string(), elem);
-        self.write_placeholders(&shape)
-    }
-
-    /// Check a new array, and set dimensions that are not known yet.
-    fn accept_shape(&self, shape: &Shape) -> Result<()> {
-        if let Axis::Pairwise = self.axis {
-            ensure!(
-                shape[0] == shape[1],
-                "expecting a square array, but receive a {shape:?} array"
-            );
-        }
-        self.dim1()?.try_set(shape[0])?;
+    /// Whether an array fits.
+    fn check_shape(&self, shape: &Shape) -> Result<()> {
+        self.axis.check(shape)?;
+        self.dim1()?.check(shape[0])?;
         if let Axis::RowColumn = self.axis {
-            self.dim2()?.try_set(shape[1])?;
+            self.dim2()?.check(shape[1])?;
         }
         Ok(())
+    }
+
+    /// Set dimensions that were not known before the new array.
+    fn finish_add(&self, shape: &Shape) -> Result<()> {
+        self.dim1()?.set(shape[0]);
+        if let Axis::RowColumn = self.axis {
+            self.dim2()?.set(shape[1]);
+        }
+        self.write_placeholders(shape)
     }
 
     pub fn remove_data(&mut self, key: &str) -> Result<()> {
@@ -565,6 +655,49 @@ impl<B: Backend> InnerCollection for InnerAxisArrays<B> {
 }
 
 impl<B: Backend> AxisArrays<B> {
+    /// The names that data frames get here. `None` if there are none, or this axis has no names.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if they cannot be read.
+    pub fn axis_names(&self) -> Result<Option<DataFrameIndex>> {
+        self.inner_or_init()?.axis_names()
+    }
+
+    pub(crate) fn add_from_iter<I, D>(&self, key: &str, data: I) -> Result<()>
+    where
+        I: Iterator<Item = D>,
+        D: ArrayChunk,
+    {
+        let _changes = self.lock_changes();
+        let (parent, old) = {
+            let arrays = self.inner_or_init()?;
+            let path = arrays.container.path();
+            let path = path.to_str().context("non-UTF-8 path")?;
+            let store = arrays.container.store()?;
+            let parent = store.open_group(path.trim_start_matches('/'))?;
+            (parent, arrays.find(key).cloned())
+        };
+        // `data` can read from here, so nothing else is locked meanwhile
+        let write = |group: &B::Group, name: &str| {
+            let container = D::write_by_chunk(data, group, name)
+                .with_context(|| format!("failed to write data to AxisArrays with key: '{key}'"))?;
+            self.inner_or_init()?
+                .check_shape(&ArrayData::get_shape(&container)?)?;
+            Ok(container)
+        };
+        let elem = if let Some(elem) = old {
+            elem.replace_with(write)?;
+            elem
+        } else {
+            ArrayElem::try_from(add(&parent, key, write)?)?
+        };
+        let shape = elem.inner()?.shape().clone();
+        let mut arrays = self.inner_or_init()?;
+        arrays.insert(key.to_string(), elem);
+        arrays.finish_add(&shape)
+    }
+
     /// Open the axis arrays stored in `group`.
     ///
     /// # Errors
@@ -586,16 +719,11 @@ impl<B: Backend> AxisArrays<B> {
             .collect::<Result<Vec<_>>>()?;
 
         // Check if shapes of arrays conform to axis
+        shapes.iter().try_for_each(|x| axis.check(x))?;
         ensure!(
             shapes.iter().map(|x| x[0]).all_equal(),
             "the size of the 1st dimension of arrays must be equal"
         );
-        if let Axis::Pairwise = axis {
-            ensure!(
-                shapes.iter().all(|x| x[0] == x[1]),
-                "the size of the 1st and 2nd dimension of arrays must be equal"
-            );
-        }
         if let Axis::RowColumn = axis {
             ensure!(
                 shapes.iter().map(|x| x[1]).all_equal(),

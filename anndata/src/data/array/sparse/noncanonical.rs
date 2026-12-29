@@ -352,7 +352,14 @@ impl<N: Clone, Ix: sprs::SpIndex> From<CsMatI<N, Ix, u64>> for CsrNonCanonical<N
         assert!(csr.is_csr());
         let num_rows = csr.rows();
         let num_cols = csr.cols();
-        let (offsets, indices, data) = csr.into_raw_storage();
+        let (mut offsets, indices, data) = csr.into_raw_storage();
+        // A part of a larger matrix
+        let first = offsets.first().copied().unwrap_or(0);
+        if first != 0 {
+            for x in &mut offsets {
+                *x -= first;
+            }
+        }
         Self::new_unchecked(num_rows, num_cols, offsets, indices, data)
     }
 }

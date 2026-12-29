@@ -1,3 +1,4 @@
+use anndata::backend::{new_draft_name, sibling};
 use std::{
     fs::File,
     io::{ErrorKind, Result as IoResult, Write},
@@ -13,6 +14,8 @@ use zarrs_storage::{
     byte_range::ByteRangeIterator,
 };
 
+pub(crate) const METADATA: &str = "zarr.json";
+
 /// A local folder. Writes are different from [`FilesystemStore`]:
 /// - They don't wait for the disk, which takes longer than all the rest. Same as in Python.
 /// - Files are replaced at once: after a crash of the program, there is the old or the new one.
@@ -26,11 +29,14 @@ impl LocalStore {
 
 fn write(path: &Path, data: &[u8]) -> IoResult<()> {
     static COUNT: AtomicU64 = AtomicU64::new(0);
-    let id = COUNT.fetch_add(1, Relaxed);
-    let mut name = path.file_name().unwrap_or_default().to_owned();
-    // Python uses the same ending
-    name.push(format!(".{}-{id}.partial", process::id()));
-    let new = path.with_file_name(name);
+    let new = if path.ends_with(METADATA) {
+        // Can be outside a draft: the name tells if it is abandoned
+        sibling(path, &new_draft_name())
+    } else {
+        let id = COUNT.fetch_add(1, Relaxed);
+        // Python uses the same ending
+        sibling(path, &format!("{}-{id}.partial", process::id()))
+    };
 
     let mut file = match File::create(&new) {
         Err(error) if error.kind() == ErrorKind::NotFound => {

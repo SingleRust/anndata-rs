@@ -4,6 +4,7 @@
 //! - Nothing is cached once an HDF5 handle was exposed.
 //! - Unnoticed: the same process opens the file again with the `hdf5` crate.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst, fence};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
@@ -13,7 +14,7 @@ use hdf5::{Dataset, Location, LocationToken};
 use crate::text::Text;
 
 #[cfg(unix)]
-use crate::{direct::Found, journal};
+use crate::{direct::Found, driver};
 
 /// By id.
 static WRITABLE: Mutex<Vec<(u64, Weak<WritableFile>)>> = Mutex::new(Vec::new());
@@ -39,6 +40,8 @@ struct WritableFile {
     has_drafts: AtomicBool,
     /// Held during a commit.
     commits: Mutex<()>,
+    /// Draft of a commit that failed, of which the file can have a part.
+    failed: Mutex<Option<PathBuf>>,
     /// For drafts: what was not written to its dataset yet.
     postponed: OnceLock<Mutex<Vec<Text>>>,
 }
@@ -123,16 +126,20 @@ impl<'a> Snapshot<'a> {
 
     /// Write what is only in memory.
     pub(crate) fn flush(&self, dataset: &Dataset) -> Option<()> {
-        if self.changes.is_none() {
+        let Some((file, _)) = self.changes else {
             // Changes to this would go unnoticed.
             return dataset.file().ok()?.is_read_only().then_some(());
-        }
+        };
         let _guard = hdf5_sys::LOCK.lock();
+        // Never half of a change of another thread
+        if file.changes.started.load(SeqCst) != file.changes.finished.load(SeqCst) {
+            return None;
+        }
         // SAFETY: open dataset.
         let status = unsafe { hdf5_sys::h5d::H5Dflush(dataset.id()) };
         #[cfg(unix)]
-        if journal::has_unwritten(dataset) {
-            dataset.file().and_then(|x| x.flush()).ok()?;
+        if driver::has_unwritten(dataset) {
+            driver::flush(dataset).ok()?;
         }
         (status >= 0).then_some(())
     }
@@ -259,7 +266,7 @@ impl FileState {
     pub(crate) fn reserve(&self, location: &Location, bytes: u64) -> anyhow::Result<()> {
         #[cfg(unix)]
         if self.is_writable() {
-            return journal::reserve(location, bytes);
+            return driver::reserve(location, bytes);
         }
         let _ = (location, bytes);
         Ok(())
@@ -268,6 +275,17 @@ impl FileState {
     /// Only one commit at a time.
     pub(crate) fn lock_commits(&self) -> Option<MutexGuard<'_, ()>> {
         self.writable.as_ref().map(|x| lock(&x.commits))
+    }
+
+    /// Set it while a commit is not complete.
+    pub(crate) fn set_failed(&self, draft: Option<PathBuf>) {
+        if let Some(file) = &self.writable {
+            *lock(&file.failed) = draft;
+        }
+    }
+
+    pub(crate) fn failed(&self) -> Option<PathBuf> {
+        lock(&self.writable.as_ref()?.failed).clone()
     }
 
     /// Call before any change except to dataset contents.

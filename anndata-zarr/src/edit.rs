@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use std::{
     collections::HashSet,
     num::NonZeroU64,
-    sync::{Arc, PoisonError},
+    sync::{Arc, MutexGuard, PoisonError},
 };
 use zarrs::{
     array::Array,
@@ -36,6 +36,8 @@ pub(crate) struct Changes {
     ready: HashSet<String>,
     /// Whether old drafts were deleted.
     pub(crate) is_clean: bool,
+    /// Draft of a commit that failed, of which the store can have a part.
+    pub(crate) failed: Option<String>,
 }
 
 /// The group that contains `path`.
@@ -47,8 +49,7 @@ impl ZarrStore {
     /// Call before a change in `group`, except to array values.
     /// Returns the version for new parts.
     pub(crate) fn prepare_change(&self, group: &str) -> Result<Version> {
-        let changes = self.changes.lock();
-        let mut changes = changes.unwrap_or_else(PoisonError::into_inner);
+        let mut changes = self.lock_changes();
         let group = group.trim_matches('/');
         let parents = group.match_indices('/').map(|x| x.0);
         for end in std::iter::once(0).chain(parents).chain([group.len()]) {
@@ -82,10 +83,25 @@ impl ZarrStore {
         }
     }
 
+    /// Call before a change of what other programs can see: they can add consolidated
+    /// metadata at any time.
+    pub(crate) fn check_metadata(&self) {
+        let mut changes = self.lock_changes();
+        if self.remote.is_some() {
+            // One request. It is always in the root
+            changes.ready.remove("");
+        } else {
+            changes.ready.clear();
+        }
+    }
+
+    pub(crate) fn lock_changes(&self) -> MutexGuard<'_, Changes> {
+        self.changes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Call after the root of a new store was written.
     pub(crate) fn reset_changes(&self) {
-        let changes = self.changes.lock();
-        *changes.unwrap_or_else(PoisonError::into_inner) = Changes::default();
+        *self.lock_changes() = Changes::default();
     }
 
     pub(crate) fn create_group(
@@ -105,9 +121,7 @@ impl ZarrStore {
 
     /// For new groups.
     pub(crate) fn mark_ready(&self, path: &str) {
-        let changes = self.changes.lock();
-        let mut changes = changes.unwrap_or_else(PoisonError::into_inner);
-        changes.ready.insert(path.to_owned());
+        self.lock_changes().ready.insert(path.to_owned());
     }
 }
 

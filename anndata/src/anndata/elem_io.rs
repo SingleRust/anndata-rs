@@ -2,7 +2,7 @@ use crate::{
     DataFrameElem, ElemCollection,
     backend::{Backend, DataContainer, GroupOp, IoError},
     container::{
-        Axis, AxisArrays, Collection, Dim, InnerCollection, Slot, collection::IndexedAxis,
+        Axis, AxisArrays, Changes, Collection, Dim, InnerCollection, Slot, collection::IndexedAxis,
         is_placeholder,
     },
     data::MAPPING_ENCODING,
@@ -67,6 +67,7 @@ pub(crate) fn new_mapping<G: GroupOp<B>, B: Backend>(store: &G, name: &str) -> R
 pub(crate) fn open_mapping<B: Backend, T: InnerCollection + 'static>(
     file: &B::Store,
     name: &'static str,
+    changes: &Changes,
     open: impl Fn(B::Group) -> Result<Collection<T>> + Send + Sync + 'static,
 ) -> Result<Collection<T>> {
     let collection = match file.open_group(name) {
@@ -75,7 +76,8 @@ pub(crate) fn open_mapping<B: Backend, T: InnerCollection + 'static>(
         Err(e) => return Err(e.into()),
     };
     let file = file.clone();
-    Ok(collection.with_init(Arc::new(move || open(new_mapping(&file, name)?))))
+    let init = Arc::new(move || open(new_mapping(&file, name)?));
+    Ok(collection.with_init(init, changes))
 }
 
 type Mappings<B> = (
@@ -92,16 +94,19 @@ pub(crate) fn open_mappings<B: Backend>(
     file: &B::Store,
     n_obs: &Dim,
     n_vars: &Dim,
+    changes: &Changes,
 ) -> Result<Mappings<B>> {
     let (o, v) = (n_obs.clone(), n_vars.clone());
-    let obsm = open_mapping::<B, _>(file, "obsm", move |g| open_obsm(g, Some(&o)))?;
+    let obsm = open_mapping::<B, _>(file, "obsm", changes, move |g| open_obsm(g, Some(&o)))?;
     let o = n_obs.clone();
-    let obsp = open_mapping::<B, _>(file, "obsp", move |g| open_obsp(g, Some(&o)))?;
-    let varm = open_mapping::<B, _>(file, "varm", move |g| open_varm(g, Some(&v)))?;
+    let obsp = open_mapping::<B, _>(file, "obsp", changes, move |g| open_obsp(g, Some(&o)))?;
+    let varm = open_mapping::<B, _>(file, "varm", changes, move |g| open_varm(g, Some(&v)))?;
     let v = n_vars.clone();
-    let varp = open_mapping::<B, _>(file, "varp", move |g| open_varp(g, Some(&v)))?;
-    let uns = open_mapping::<B, _>(file, "uns", ElemCollection::new)?;
+    let varp = open_mapping::<B, _>(file, "varp", changes, move |g| open_varp(g, Some(&v)))?;
+    let uns = open_mapping::<B, _>(file, "uns", changes, ElemCollection::new)?;
     let (o, v) = (n_obs.clone(), n_vars.clone());
-    let layers = open_mapping::<B, _>(file, "layers", move |g| open_layers(g, Some(&o), Some(&v)))?;
+    let layers = open_mapping::<B, _>(file, "layers", changes, move |g| {
+        open_layers(g, Some(&o), Some(&v))
+    })?;
     Ok((obsm, obsp, varm, varp, uns, layers))
 }

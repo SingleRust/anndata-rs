@@ -172,6 +172,29 @@ impl<N, T: SpIndex> CompressedParts<N, T> {
 }
 
 impl<N: BackendData, T: BackendData + SpIndex> CompressedParts<N, T> {
+    /// Validate and convert. Unsorted CSC is sorted, as there is no type for it.
+    fn into_matrix(mut self) -> anyhow::Result<CsMatI<N, T, u64>> {
+        self = match self.try_into_matrix() {
+            Ok(matrix) => return Ok(matrix),
+            Err((parts, _)) if parts.storage == CompressedStorage::CSC => parts,
+            Err((_, error)) => return Err(error),
+        };
+        self.check_offsets()?;
+        for range in self.indptr.windows(2) {
+            let range = to_usize(range[0])..to_usize(range[1]);
+            let indices = &mut self.indices[range.clone()];
+            if !indices.is_sorted() {
+                let data = &mut self.data[range];
+                let mut run: Vec<_> = indices.iter().copied().zip(data.iter().cloned()).collect();
+                run.sort_by_key(|x| x.0);
+                for ((index, value), new) in indices.iter_mut().zip(data).zip(run) {
+                    (*index, *value) = new;
+                }
+            }
+        }
+        self.try_into_matrix().map_err(|(_, e)| e)
+    }
+
     /// For CSR with unsorted or duplicate indices. Anything else is an error.
     #[expect(clippy::needless_bitwise_bool, reason = "vectorised")]
     fn into_noncanonical(self) -> anyhow::Result<CsrNonCanonical<N>> {
@@ -756,9 +779,7 @@ impl<N: BackendData, T: BackendData + SpIndex + num::FromPrimitive> Readable for
     where
         Self: Sized,
     {
-        read_parts::<B, N, T>(container)?
-            .try_into_matrix()
-            .map_err(|(_, e)| e)
+        read_parts::<B, N, T>(container)?.into_matrix()
     }
 }
 
@@ -860,7 +881,7 @@ fn read_major<B: Backend, N: BackendData, T: BackendData + SpIndex + num::FromPr
 
     let read_data = || data_ds.read_ranges_cast::<N>(&nonzeros);
     let read_indices = || read_indices_ranges::<B, _, T>(&indices_ds, &nonzeros);
-    let (data, indices) = if to_usize(nnz) < MIN_PARALLEL_NNZ {
+    let (data, indices) = if to_usize(nnz) < B::MIN_PARALLEL_READ {
         (read_data(), read_indices())
     } else {
         run_isolated(|| rayon::join(read_data, read_indices))
@@ -927,8 +948,7 @@ impl<N: BackendData, T: BackendData + SpIndex + ToPrimitive + num::Integer + num
         let minor_axis = 1 - major_axis;
         let major_bounds = SelectInfoElemBounds::new(&selection[major_axis], shape[major_axis])?;
         let res = read_major::<B, N, T>(container, storage, (shape[0], shape[1]), &major_bounds)?
-            .try_into_matrix()
-            .map_err(|(_, e)| e)?;
+            .into_matrix()?;
 
         if selection[minor_axis].is_full() {
             Ok(res)

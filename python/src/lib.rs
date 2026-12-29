@@ -1,3 +1,5 @@
+mod logger;
+
 use pyo3::pymodule;
 
 #[pymodule]
@@ -6,10 +8,8 @@ mod anndata_rs {
     use pyo3::{Bound, PyResult};
 
     #[pymodule_init]
-    #[expect(clippy::unnecessary_wraps, reason = "pyo3 needs it")]
-    fn init(_: &Bound<'_, PyModule>) -> PyResult<()> {
-        pyo3_log::init();
-        Ok(())
+    fn init(module: &Bound<'_, PyModule>) -> PyResult<()> {
+        crate::logger::init(module.py())
     }
 
     #[pymodule_export]

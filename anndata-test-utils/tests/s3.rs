@@ -255,19 +255,23 @@ fn check_failed_copies(adata: &AnnData<Zarr>, url: &str) -> Result<()> {
     let old = read("new")?;
     COPIES.store(0, SeqCst);
     let error = adata.obsm()?.add("new", new.clone()).err().unwrap();
-    assert!(
-        format!("{error:#}").contains("the new data is in "),
-        "{error:#}"
-    );
+    let error = format!("{error:#}");
+    assert!(error.contains("obsm/new is unchanged"), "{error}");
     assert!(old.is_some());
     assert_eq!(read("new")?, old);
     // Not a mix of old and new data
     COPIES.store(1, SeqCst);
-    assert!(adata.obsm()?.add("new", new.clone()).is_err());
-    assert!(open()?.obsm()?.keys()?.iter().all(|x| x != "new"));
+    let error = adata.obsm()?.add("new", new.clone()).err().unwrap();
+    let error = format!("{error:#}");
+    assert!(error.contains("obsm/new is incomplete"), "{error}");
+    let error = read("new").err().unwrap();
+    let error = format!("{error:#}");
+    assert!(error.contains("was interrupted"), "{error}");
     COPIES.store(i64::MAX, SeqCst);
-    adata.obsm()?.add("new", new.clone())?;
+    // The next change finishes it
+    adata.obsm()?.add("other", new.clone())?;
     assert_eq!(read("new")?, Some(new));
+    adata.obsm()?.remove("other")?;
     Ok(())
 }
 

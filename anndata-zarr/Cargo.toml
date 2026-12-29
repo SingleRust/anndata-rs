@@ -18,15 +18,19 @@ zarrs = { version = "0.23.10", features = ["ndarray", "sharding", "zlib", "zstd"
 zarrs_storage = "0.4.3"
 zarrs_object_store = "0.6.2"
 rayon = "1.11"
-object_store = { version = "0.13.2", features = ["aws", "gcp", "azure"] }
+object_store = { version = "0.13.2", features = ["aws", "gcp", "azure", "http"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync"] }
 url = "2.5"
 futures = "0.3"
 smallvec = "1.15"
+# As in `zarrs`
+blosc-src = { version = "0.3.6", features = ["lz4", "snappy", "zlib", "zstd"] }
+zstd = "0.13.3"
 
 [dev-dependencies]
 async-trait = "0.1"
 ndarray-rand = "0.16"
+polars = { version = "0.55.2", default-features = false }
 sprs = "0.11.4"
 tempfile = "3.2"
 

@@ -193,11 +193,11 @@ impl Element for Data {
 }
 
 impl Writable for Data {
-    fn check(&self) -> Result<()> {
+    fn check<B: Backend>(&self) -> Result<()> {
         match self {
-            Data::ArrayData(data) => data.check(),
-            Data::Scalar(data) => data.check(),
-            Data::Mapping(data) => data.check(),
+            Data::ArrayData(data) => data.check::<B>(),
+            Data::Scalar(data) => data.check::<B>(),
+            Data::Mapping(data) => data.check::<B>(),
         }
     }
 

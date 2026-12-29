@@ -9,14 +9,34 @@ use anndata::{
     ArrayData, ArrayElem, AxisArrays, AxisArraysOp, Backend, Data, DataFrameElem, Elem,
     ElemCollection, ElemCollectionOp, StackedArrayElem, StackedAxisArrays, StackedDataFrame,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use polars::series::Series;
+use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use pyo3_polars::{PyDataFrame, PySeries};
 use rand::Rng;
 use rand::SeedableRng;
 
 use super::{PyArrayElem, PyChunkedArray, PyElem};
+
+fn no_such_key(key: &str) -> PyErr {
+    PyKeyError::new_err(key.to_owned())
+}
+
+fn random_rows(length: usize, size: usize, replace: bool, seed: u64) -> PyResult<Vec<usize>> {
+    if size > 0 && (length == 0 || !replace && size > length) {
+        let message = format!("cannot take {size} of {length} rows");
+        return Err(PyValueError::new_err(message));
+    }
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    Ok(if replace {
+        std::iter::repeat_with(|| rng.random_range(0..length))
+            .take(size)
+            .collect()
+    } else {
+        rand::seq::index::sample(&mut rng, length, size).into_vec()
+    })
+}
 
 /// Trait for `Elem` to abtract over different backends.
 pub trait ElemTrait: Send + Sync {
@@ -82,9 +102,9 @@ impl<B: Backend + 'static> ArrayElemTrait for ArrayElem<B> {
     }
 
     fn get(&self, subscript: &Bound<'_, PyAny>) -> Result<PyArrayData> {
-        let mut inner = self.inner()?;
-        let slice = to_select_info(subscript, inner.shape())?;
-        inner.select::<_>(slice.as_ref()).map(Into::into)
+        // Python code runs here, so not with a lock
+        let slice = to_select_info(subscript, &self.shape()?.into())?;
+        self.inner()?.select::<_>(slice.as_ref()).map(Into::into)
     }
 
     fn take(&self) -> Result<PyArrayData> {
@@ -100,17 +120,9 @@ impl<B: Backend + 'static> ArrayElemTrait for ArrayElem<B> {
     }
 
     fn chunk(&self, size: usize, replace: bool, seed: u64) -> Result<ArrayData> {
-        let length = self.shape()?[0];
-        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-        let idx: Vec<usize> = if replace {
-            std::iter::repeat_with(|| rng.random_range(0..length))
-                .take(size)
-                .collect()
-        } else {
-            rand::seq::index::sample(&mut rng, length, size).into_vec()
-        };
+        let rows = random_rows(self.shape()?[0], size, replace, seed)?;
         self.inner()?
-            .select_axis::<_>(0, &SelectInfoElem::from(idx))
+            .select_axis::<_>(0, &SelectInfoElem::from(rows))
     }
 
     fn chunked(&self, chunk_size: usize) -> Result<PyChunkedArray> {
@@ -145,16 +157,8 @@ impl<B: Backend + 'static> ArrayElemTrait for StackedArrayElem<B> {
     }
 
     fn chunk(&self, size: usize, replace: bool, seed: u64) -> Result<ArrayData> {
-        let length = self.shape()?[0];
-        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-        let idx: Vec<usize> = if replace {
-            std::iter::repeat_with(|| rng.random_range(0..length))
-                .take(size)
-                .collect()
-        } else {
-            rand::seq::index::sample(&mut rng, length, size).into_vec()
-        };
-        self.select_axis::<ArrayData, _>(0, &SelectInfoElem::from(idx))
+        let rows = random_rows(self.shape()?[0], size, replace, seed)?;
+        self.select_axis::<ArrayData, _>(0, &SelectInfoElem::from(rows))
     }
 
     fn chunked(&self, chunk_size: usize) -> Result<PyChunkedArray> {
@@ -172,19 +176,17 @@ pub trait DataFrameElemTrait: Send + Sync {
 impl<B: Backend> DataFrameElemTrait for DataFrameElem<B> {
     fn get<'py>(&self, subscript: &Bound<'py, PyAny>) -> Result<Bound<'py, PyAny>> {
         let py = subscript.py();
+        // Without a lock while Python code runs
         if let Ok(key) = subscript.extract::<&str>() {
-            Ok(PySeries(
-                self.inner()?
-                    .column(key)?
-                    .clone()
-                    .take_materialized_series(),
-            )
-            .into_pyobject(py)?)
+            if !self.contains(key) {
+                return Err(no_such_key(key).into());
+            }
+            let column = self.inner()?.column(key)?.clone();
+            Ok(PySeries(column.take_materialized_series()).into_pyobject(py)?)
         } else {
-            let mut inner = self.inner()?;
-            let shape = (inner.height(), inner.width()).into();
+            let shape = self.inner().map(|x| (x.height(), x.width()).into())?;
             let slice = to_select_info(subscript, &shape)?;
-            let df = inner.select(slice.as_ref())?;
+            let df = self.inner()?.select(slice.as_ref())?;
             Ok(PyDataFrame(df).into_pyobject(py)?)
         }
     }
@@ -209,6 +211,9 @@ impl<B: Backend> DataFrameElemTrait for StackedDataFrame<B> {
     fn get<'py>(&self, subscript: &Bound<'py, PyAny>) -> Result<Bound<'py, PyAny>> {
         let py = subscript.py();
         if let Ok(key) = subscript.extract::<&str>() {
+            if !self.contains(key) {
+                return Err(no_such_key(key).into());
+            }
             Ok(PySeries(self.column(key)?.clone().take_materialized_series()).into_pyobject(py)?)
         } else {
             let shape = (self.height(), self.width()).into();
@@ -251,7 +256,7 @@ impl<B: Backend + 'static> AxisArrayTrait for AxisArrays<B> {
 
     fn get(&self, key: &str) -> Result<PyArrayData> {
         Ok(AxisArraysOp::get(&self, key)?
-            .context(format!("No such key: {key}"))?
+            .ok_or_else(|| no_such_key(key))?
             .inner()?
             .data()?
             .into())
@@ -259,11 +264,14 @@ impl<B: Backend + 'static> AxisArrayTrait for AxisArrays<B> {
 
     fn el(&self, key: &str) -> Result<PyArrayElem> {
         Ok(AxisArraysOp::get(&self, key)?
-            .context(format!("No such key: {key}"))?
+            .ok_or_else(|| no_such_key(key))?
             .into())
     }
 
     fn set(&self, key: &str, data: PyArrayData) -> Result<()> {
+        if let Some(names) = self.axis_names()? {
+            data.check_names(key, &names)?;
+        }
         (&self).add::<ArrayData>(key, data.into())
     }
 
@@ -285,7 +293,7 @@ impl<B: Backend + 'static> AxisArrayTrait for StackedAxisArrays<B> {
         Ok(self
             .deref()
             .get(key)
-            .context(format!("No such key: {key}"))?
+            .ok_or_else(|| no_such_key(key))?
             .data::<ArrayData>()?
             .into())
     }
@@ -294,7 +302,7 @@ impl<B: Backend + 'static> AxisArrayTrait for StackedAxisArrays<B> {
         Ok(self
             .deref()
             .get(key)
-            .context(format!("No such key: {key}"))?
+            .ok_or_else(|| no_such_key(key))?
             .clone()
             .into())
     }
@@ -328,7 +336,7 @@ impl<B: Backend + 'static> ElemCollectionTrait for ElemCollection<B> {
 
     fn get(&self, key: &str) -> Result<PyData> {
         Ok(ElemCollectionOp::get(&self, key)?
-            .context(format!("No such key: {key}"))?
+            .ok_or_else(|| no_such_key(key))?
             .inner()?
             .data()?
             .into())
@@ -336,7 +344,7 @@ impl<B: Backend + 'static> ElemCollectionTrait for ElemCollection<B> {
 
     fn el(&self, key: &str) -> Result<PyElem> {
         Ok(ElemCollectionOp::get(&self, key)?
-            .context(format!("No such key: {key}"))?
+            .ok_or_else(|| no_such_key(key))?
             .into())
     }
 

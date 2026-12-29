@@ -5,13 +5,16 @@ pub use dataset::{AnnDataSet, StackedAnnData};
 use elem_io::{open_df, open_mappings};
 
 use crate::{
-    ArrayElemOp, AxisArraysOp, ElemCollectionOp,
-    backend::{Backend, DataContainer, Draft, IoError, StoreOp, write_file},
+    ArrayElemOp, AxisArraysOp,
+    backend::{Backend, DataContainer, DataType, Draft, Hidden, IoError, StoreOp, write_file},
     container::{
-        ArrayElem, AxisArrays, DataFrameElem, Dim, ElemCollection, InnerArrayElem,
+        ArrayElem, AxisArrays, Changes, DataFrameElem, Dim, ElemCollection, InnerArrayElem,
         InnerDataFrameElem, Slot, create_placeholder, stage_placeholder, write_placeholder,
     },
-    data::*,
+    data::{
+        ArrayData, DataFrameIndex, SelectInfoElem, SelectInfoElemBounds, Selectable, Shape,
+        array::Categories, utils,
+    },
     traits::AnnDataOp,
 };
 
@@ -49,6 +52,7 @@ pub struct AnnData<B: Backend> {
     pub(crate) uns: ElemCollection<B>,
     /// Layers of data.
     pub(crate) layers: AxisArrays<B>,
+    pub(crate) changes: Changes,
 }
 
 impl<B: Backend> std::fmt::Debug for AnnData<B> {
@@ -173,7 +177,9 @@ impl<B: Backend> AnnData<B> {
             file.check_exists()?;
         }
 
-        let (obsm, obsp, varm, varp, uns, layers) = open_mappings(&file, &n_obs, &n_vars)?;
+        let changes = Changes::default();
+        let (obsm, obsp, varm, varp, uns, layers) =
+            open_mappings(&file, &n_obs, &n_vars, &changes)?;
 
         Ok(Self {
             file,
@@ -188,6 +194,7 @@ impl<B: Backend> AnnData<B> {
             varp,
             uns,
             layers,
+            changes,
         })
     }
 
@@ -197,10 +204,15 @@ impl<B: Backend> AnnData<B> {
     ///
     /// Returns an error if the file cannot be created or its groups cannot be initialized.
     pub fn new<P: AsRef<Path>>(filename: P) -> Result<Self> {
-        let file = B::new(filename)?;
+        Self::in_new_file(B::new(filename)?)
+    }
+
+    fn in_new_file(file: B::Store) -> Result<Self> {
         let n_obs = Dim::empty();
         let n_vars = Dim::empty();
-        let (obsm, obsp, varm, varp, uns, layers) = open_mappings(&file, &n_obs, &n_vars)?;
+        let changes = Changes::default();
+        let (obsm, obsp, varm, varp, uns, layers) =
+            open_mappings(&file, &n_obs, &n_vars, &changes)?;
         for name in ["obs", "var"] {
             create_placeholder::<B, _>(&file, name, 0)?;
         }
@@ -217,6 +229,7 @@ impl<B: Backend> AnnData<B> {
             file,
             n_obs,
             n_vars,
+            changes,
         })
     }
 
@@ -232,6 +245,55 @@ impl<B: Backend> AnnData<B> {
         let name = table.stage_index(&mut draft, &index)?;
         commit_with_names(draft, Some(table.container()), arrays, &index)?;
         table.use_index(index, &name)
+    }
+
+    /// Set `obs` and the names of its rows in one step.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the lengths do not fit, or writing fails. Then nothing is changed.
+    pub fn set_obs_with_names(&self, obs: DataFrame, names: DataFrameIndex) -> Result<()> {
+        self.set_table("obs", (&self.obs, &self.n_obs, &self.obsm), obs, names)
+    }
+
+    /// Set `var` and the names of its rows in one step.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the lengths do not fit, or writing fails. Then nothing is changed.
+    pub fn set_var_with_names(&self, var: DataFrame, names: DataFrameIndex) -> Result<()> {
+        self.set_table("var", (&self.var, &self.n_vars, &self.varm), var, names)
+    }
+
+    fn set_table(
+        &self,
+        name: &str,
+        (table, n, arrays): (&DataFrameElem<B>, &Dim, &AxisArrays<B>),
+        data: DataFrame,
+        names: DataFrameIndex,
+    ) -> Result<()> {
+        let _changes = self.changes.lock();
+        ensure!(
+            data.width() == 0 || data.height() == names.len(),
+            "'{name}' has {} rows, but {} names",
+            data.height(),
+            names.len()
+        );
+        let len = names.len();
+        n.check(len)?;
+        let mut slot = table.lock();
+        if let Some(table) = slot.as_mut() {
+            let mut draft = Draft::new(self.file.clone());
+            let new = table.stage_with_names(&mut draft, data, names)?;
+            commit_with_names(draft, Some(table.container()), arrays, &new.1)?;
+            table.finish_subset(new);
+        } else {
+            let new = InnerDataFrameElem::new(&self.file, name, Some(names.clone()), &data)?;
+            *slot = Some(new);
+            self.set_frame_names(arrays, &names)?;
+        }
+        n.set(len);
+        Ok(())
     }
 
     /// Set the names of the data frames in `obsm` or `varm`.
@@ -260,6 +322,22 @@ impl<B: Backend> AnnData<B> {
             return Ok(());
         }
         write_placeholder::<B>(&self.file, name, n)
+    }
+
+    pub(crate) fn check_x_shape(&self, shape: &Shape) -> Result<()> {
+        ensure!(
+            shape.ndim() >= 2,
+            "X must be a N dimensional array, where N >= 2"
+        );
+        self.n_obs.check(shape[0])?;
+        self.n_vars.check(shape[1])
+    }
+
+    /// Set dimensions that were not known before the new `X`.
+    pub(crate) fn finish_set_x(&self, shape: &Shape) -> Result<()> {
+        self.n_obs.set(shape[0]);
+        self.n_vars.set(shape[1]);
+        self.write_placeholders(shape[0], shape[1])
     }
 
     /// Python cannot open files without `obs` and `var`.
@@ -306,20 +384,26 @@ impl<B: Backend> AnnData<B> {
 
         utils::check_output(&self.filename(), filename.as_ref())?;
         write_file::<O>(filename.as_ref(), |path| {
-            let adata = AnnData::<O>::new(path)?;
+            let file = O::new(path)?;
+            let hidden = Hidden::<O>::new(file.clone(), "")?;
+            let adata = AnnData::<O>::in_new_file(file)?;
 
             adata.set_n_obs(self.n_obs()?)?;
             adata.set_n_vars(self.n_vars()?)?;
 
             if !self.get_obs().is_none() && saved_fields.contains("obs") {
-                adata.new_table("obs", &adata.obs, self.obs_names()?, &self.read_obs()?)?;
+                let (obs, categories) = read_table(&self.obs)?;
+                adata.new_table("obs", &adata.obs, self.obs_names()?, &obs, &categories)?;
             }
             if !self.get_var().is_none() && saved_fields.contains("var") {
-                adata.new_table("var", &adata.var, self.var_names()?, &self.read_var()?)?;
+                let (var, categories) = read_table(&self.var)?;
+                adata.new_table("var", &adata.var, self.var_names()?, &var, &categories)?;
             }
 
             if saved_fields.contains("X") {
-                if let Some(chunk_size) = chunk_size {
+                // Chunks are rows, which columns of CSC don't have
+                let is_csc = matches!(self.x.dtype(), Some(DataType::CscMatrix { .. }));
+                if let Some(chunk_size) = chunk_size.filter(|_| !is_csc) {
                     if let Some(chunks) = self.x.chunks::<ArrayData>(chunk_size)? {
                         chunks
                             .map_ok(|x| x.0)
@@ -351,9 +435,7 @@ impl<B: Backend> AnnData<B> {
                     .process_results(|it| adata.set_varp(it))??;
             }
             if saved_fields.contains("uns") {
-                self.uns()?
-                    .iter_item::<Data>()?
-                    .process_results(|it| adata.set_uns(it))??;
+                self.uns.copy_to(&adata.uns)?;
             }
             if saved_fields.contains("layers") {
                 self.layers()?
@@ -362,6 +444,7 @@ impl<B: Backend> AnnData<B> {
             }
 
             adata.write_placeholders(self.n_obs()?, self.n_vars()?)?;
+            hidden.show()?;
             adata.close()
         })
     }
@@ -386,17 +469,23 @@ impl<B: Backend> AnnData<B> {
         let n_vars = SelectInfoElemBounds::new(&var_idx, self.n_vars()?)?.len();
         utils::check_output(&self.filename(), filename.as_ref())?;
         write_file::<O>(filename.as_ref(), |path| {
-            let adata = AnnData::<O>::new(path)?;
+            let file = O::new(path)?;
+            let hidden = Hidden::<O>::new(file.clone(), "")?;
+            let adata = AnnData::<O>::in_new_file(file)?;
             adata.set_n_obs(n_obs)?;
             adata.set_n_vars(n_vars)?;
 
             if !self.get_obs().is_none() {
-                let obs = Selectable::select_axis(&self.read_obs()?, 0, obs_idx)?;
-                adata.new_table("obs", &adata.obs, self.obs_names()?.select(obs_idx)?, &obs)?;
+                let (obs, categories) = read_table(&self.obs)?;
+                let obs = Selectable::select_axis(&obs, 0, obs_idx)?;
+                let names = self.obs_names()?.select(obs_idx)?;
+                adata.new_table("obs", &adata.obs, names, &obs, &categories.only_used())?;
             }
             if !self.get_var().is_none() {
-                let var = Selectable::select_axis(&self.read_var()?, 0, var_idx)?;
-                adata.new_table("var", &adata.var, self.var_names()?.select(var_idx)?, &var)?;
+                let (var, categories) = read_table(&self.var)?;
+                let var = Selectable::select_axis(&var, 0, var_idx)?;
+                let names = self.var_names()?.select(var_idx)?;
+                adata.new_table("var", &adata.var, names, &var, &categories.only_used())?;
             }
 
             if let Some(x) = self.x.slice::<ArrayData, _>(&selection)? {
@@ -415,14 +504,13 @@ impl<B: Backend> AnnData<B> {
             self.varp()?
                 .iter_item_slice::<ArrayData, _>([var_idx.clone(), var_idx.clone()])?
                 .process_results(|it| adata.set_varp(it))??;
-            self.uns()?
-                .iter_item::<Data>()?
-                .process_results(|it| adata.set_uns(it))??;
+            self.uns.copy_to(&adata.uns)?;
             self.layers()?
                 .iter_item_slice::<ArrayData, _>(&selection)?
                 .process_results(|it| adata.set_layers(it))??;
 
             adata.write_placeholders(n_obs, n_vars)?;
+            hidden.show()?;
             adata.close()
         })
     }
@@ -434,12 +522,14 @@ impl<B: Backend> AnnData<B> {
         table: &DataFrameElem<B>,
         index: DataFrameIndex,
         data: &DataFrame,
+        categories: &Categories,
     ) -> Result<()> {
-        table.insert(InnerDataFrameElem::new(
+        table.insert(InnerDataFrameElem::with_categories(
             &self.file,
             name,
             Some(index),
             data,
+            categories,
         )?);
         Ok(())
     }
@@ -478,8 +568,7 @@ impl<B: Backend> AnnData<B> {
     where
         S: AsRef<[SelectInfoElem]>,
     {
-        let mut obs_lock = self.n_obs.lock();
-        let mut vars_lock = self.n_vars.lock();
+        let _changes = self.changes.lock();
         let slice = selection.as_ref();
         ensure!(
             slice.len() == 2,
@@ -493,12 +582,14 @@ impl<B: Backend> AnnData<B> {
         let obs_ix = &slice[0];
         let var_ix = &slice[1];
         // Check the selection before modifying anything
-        let new_n_obs = (!obs_lock.is_empty())
-            .then(|| anyhow::Ok(SelectInfoElemBounds::new(obs_ix, obs_lock.get())?.len()))
-            .transpose()?;
-        let new_n_vars = (!vars_lock.is_empty())
-            .then(|| anyhow::Ok(SelectInfoElemBounds::new(var_ix, vars_lock.get())?.len()))
-            .transpose()?;
+        let new_len = |ix, dim: &Dim| {
+            let dim = dim.lock();
+            (!dim.is_empty())
+                .then(|| anyhow::Ok(SelectInfoElemBounds::new(ix, dim.get())?.len()))
+                .transpose()
+        };
+        let new_n_obs = new_len(obs_ix, &self.n_obs)?;
+        let new_n_vars = new_len(var_ix, &self.n_vars)?;
 
         // All in one draft: parts of different sizes would not fit together.
         let mut draft = Draft::new(self.file.clone());
@@ -536,6 +627,8 @@ impl<B: Backend> AnnData<B> {
             arrays.extend(layers.stage_subset(&mut draft, obs_ix, var_ix, None)?);
         }
 
+        // The last locks, as others are not taken while holding these
+        let (mut obs_lock, mut vars_lock) = (self.n_obs.lock(), self.n_vars.lock());
         let containers = arrays.iter_mut().map(|x| x.0.container());
         let containers = containers.chain(tables.iter_mut().map(|x| x.0.container()));
         draft.commit(containers.chain(x.iter_mut().map(InnerArrayElem::container)))?;
@@ -559,6 +652,14 @@ impl<B: Backend> AnnData<B> {
 
         Ok(())
     }
+}
+
+/// `obs` or `var`, and what is needed to write it the same way.
+fn read_table<B: Backend>(table: &DataFrameElem<B>) -> Result<(DataFrame, Categories)> {
+    let mut table = table.inner()?;
+    let data = table.data()?.clone();
+    let categories = table.categories(&data);
+    Ok((data, categories))
 }
 
 /// Commit changes to `table` together with new names for the data frames in `arrays`.

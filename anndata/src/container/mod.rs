@@ -11,6 +11,7 @@ pub(crate) use placeholder::{
     create_placeholder, is_placeholder, stage_placeholder, write_placeholder,
 };
 
+pub(crate) use collection::Changes;
 pub use collection::{
     Axis, AxisArrays, Collection, Dim, ElemCollection, InnerCollection, StackedAxisArrays,
 };

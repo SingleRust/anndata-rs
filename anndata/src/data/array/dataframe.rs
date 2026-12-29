@@ -42,8 +42,11 @@ impl Element for DataFrame {
 }
 
 impl Writable for DataFrame {
-    fn check(&self) -> Result<()> {
-        self.columns().iter().try_for_each(check_column)
+    fn check<B: Backend>(&self) -> Result<()> {
+        self.columns().iter().try_for_each(|x| {
+            B::check_column_name(x.name())?;
+            check_column(x)
+        })
     }
 
     fn write<B: Backend, G: GroupOp<B>>(
@@ -52,7 +55,8 @@ impl Writable for DataFrame {
         name: &str,
     ) -> Result<DataContainer<B>> {
         // Python needs an index
-        write_indexed(self, location, name, &self.height().into())
+        let index = self.height().into();
+        write_indexed(self, location, name, &index, &Categories::default())
     }
 
     /// Keeps the index if it still fits.
@@ -69,14 +73,15 @@ impl Writable for DataFrame {
                 return self.write(group, &name).map(drop);
             }
         };
+        let categories = Categories::read(old, self);
         if self.get_column_index(&index_name).is_some() {
             // Now the name of a column
             let index = DataFrameIndex::read(old)?;
             let (group, name) = draft.replace(&old.path(), None)?;
-            return write_indexed(self, group, &name, &index).map(drop);
+            return write_indexed(self, group, &name, &index, &categories).map(drop);
         }
         let (group, name) = draft.replace(&old.path(), Some(index_name.clone()))?;
-        write_columns(self, group, &name, index_name).map(drop)
+        write_columns(self, group, &name, index_name, &categories).map(drop)
     }
 }
 
@@ -86,16 +91,156 @@ fn write_columns<B: Backend, G: GroupOp<B>>(
     location: &G,
     name: &str,
     index_name: String,
+    categories: &Categories,
 ) -> Result<B::Group> {
-    data.check()?;
+    data.check::<B>()?;
     let mut group = location.new_group(name)?;
     let mut metadata = data.metadata();
     metadata.insert("_index", index_name.into());
     metadata.save(&mut group)?;
     for x in data.columns() {
-        write_column(x, &group, x.name())?;
+        match categories.encode(x) {
+            Some(data) => data.write(&group, x.name())?,
+            None => write_column(x, &group, x.name())?,
+        };
     }
     Ok(group)
+}
+
+/// Categories that the columns of a data frame had before.
+///
+/// Such columns are read as text. This writes them like they were, with the same order.
+#[derive(Default)]
+pub(crate) struct Categories {
+    /// For each column its categories, and whether they are ordered.
+    columns: HashMap<String, (Array1<String>, bool)>,
+    /// Python drops the others after a selection of rows.
+    only_used: bool,
+}
+
+impl Categories {
+    /// Those in `old` of the columns with text in `new`. Without columns that cannot be read.
+    pub(crate) fn read<B: Backend>(old: &DataContainer<B>, new: &DataFrame) -> Self {
+        let read = |name: &str| {
+            let container = DataContainer::<B>::open(old.as_group()?, name)?;
+            let group = container.as_group()?;
+            ensure!(container.encoding_type()? == crate::backend::DataType::Categorical);
+            let (categories, _) = DataContainer::<B>::open_values(group, "categories")?;
+            ensure!(categories.dtype()? == ScalarType::String);
+            let ordered = group.get_attr("ordered").unwrap_or(false);
+            anyhow::Ok((categories.read_array()?, ordered))
+        };
+        let columns = new.columns().iter().filter(|x| text_values(x).is_some());
+        let names = columns.map(|x| x.name().to_string());
+        Self {
+            columns: names
+                .filter_map(|x| {
+                    let column = read(&x).ok()?;
+                    Some((x, column))
+                })
+                .collect(),
+            only_used: false,
+        }
+    }
+
+    pub(crate) fn only_used(self) -> Self {
+        Self {
+            only_used: true,
+            ..self
+        }
+    }
+
+    pub(crate) fn encode_all(&self, data: &DataFrame) -> Vec<(String, CategoricalArray)> {
+        let columns = data.columns().iter();
+        columns
+            .filter_map(|x| Some((x.name().to_string(), self.encode(x)?)))
+            .collect()
+    }
+
+    /// `None` if the column has other values.
+    fn encode(&self, column: &Column) -> Option<CategoricalArray> {
+        let (categories, ordered) = self.columns.get(column.name().as_str())?;
+        let numbers = categories.iter().map(String::as_str).zip(0..);
+        let numbers: HashMap<&str, u32> = numbers.collect();
+        let mut codes = Vec::with_capacity(column.len());
+        for value in text_values(column)? {
+            codes.push(match value {
+                Some(x) => Some(*numbers.get(x)?),
+                None => None,
+            });
+        }
+        let mut categories = categories.clone();
+        if self.only_used {
+            let mut new_codes = vec![None; categories.len()];
+            for x in codes.iter().flatten() {
+                new_codes[*x as usize] = Some(0);
+            }
+            let used: Vec<_> = new_codes.iter().positions(Option::is_some).collect();
+            for (new, old) in (0..).zip(&used) {
+                new_codes[*old] = Some(new);
+            }
+            for x in codes.iter_mut().flatten() {
+                *x = new_codes[*x as usize]?;
+            }
+            categories = used.iter().map(|x| categories[*x].clone()).collect();
+        }
+        Some(CategoricalArray {
+            codes: Array1::from(codes).into_dyn(),
+            categories,
+            ordered: *ordered,
+        })
+    }
+}
+
+fn text_values(column: &Column) -> Option<Box<dyn Iterator<Item = Option<&str>> + '_>> {
+    match column.dtype() {
+        DataType::String => Some(Box::new(column.str().ok()?.iter())),
+        DataType::Categorical(_, _) => Some(Box::new(column.cat32().ok()?.iter_str())),
+        _ => None,
+    }
+}
+
+/// A data frame with what polars has no place for.
+pub struct Table {
+    pub data: DataFrame,
+    pub index: DynArray,
+    index_name: String,
+    categories: Categories,
+}
+
+impl Table {
+    pub(crate) fn read<B: Backend>(from: &DataContainer<B>) -> Result<Self> {
+        let data = DataFrame::read(from)?;
+        let index_name: String = from.get_attr("_index")?;
+        let index = match DataContainer::<B>::open(from.as_group()?, &index_name)? {
+            x @ DataContainer::Dataset(_) => DynArray::read(&x)?,
+            _ => Array1::from(DataFrameIndex::read(from)?.into_vec()).into(),
+        };
+        Ok(Self {
+            categories: Categories::read(from, &data),
+            data,
+            index,
+            index_name,
+        })
+    }
+
+    pub(crate) fn write<B: Backend, G: GroupOp<B>>(
+        &self,
+        to: &G,
+        name: &str,
+    ) -> Result<DataContainer<B>> {
+        let index_name = self.index_name.clone();
+        let group = write_columns(&self.data, to, name, index_name, &self.categories)?;
+        if self.data.get_column_index(&self.index_name).is_none() {
+            self.index.write(&group, &self.index_name)?;
+        }
+        Ok(DataContainer::Group(group))
+    }
+
+    /// Codes for the columns that are categories in the file, but were read as text.
+    pub fn encode_categories(&self) -> Vec<(String, CategoricalArray)> {
+        self.categories.encode_all(&self.data)
+    }
 }
 
 pub(crate) fn write_indexed<B: Backend, G: GroupOp<B>>(
@@ -103,10 +248,11 @@ pub(crate) fn write_indexed<B: Backend, G: GroupOp<B>>(
     location: &G,
     name: &str,
     index: &DataFrameIndex,
+    categories: &Categories,
 ) -> Result<DataContainer<B>> {
     let columns = data.get_column_names();
     let index_name = index.name_beside(|x| columns.iter().any(|name| name.as_str() == x));
-    let group = write_columns(data, location, name, index_name.clone())?;
+    let group = write_columns(data, location, name, index_name.clone(), categories)?;
     index.write(&group, &index_name)?;
     Ok(DataContainer::Group(group))
 }
@@ -552,7 +698,10 @@ fn read_cat_as_series<B: Backend>(container: &DataContainer<B>) -> Result<Series
 
     macro_rules! fun {
         ($variant:ident, $value:expr) => {
-            codes.iter().map(|x| x.map(|i| $value[i].clone())).collect()
+            codes
+                .iter()
+                .map(|x| x.and_then(|i| ndarray::ArrayRef::get(&$value, i).cloned()))
+                .collect()
         };
     }
 

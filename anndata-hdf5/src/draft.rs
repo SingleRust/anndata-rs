@@ -5,15 +5,15 @@
 //! - What replaces a small element is written to the file itself, to a group without a link. This
 //!   is faster, and only the space of the old element is lost.
 //!
-//! Each flush writes everything or nothing, see [`journal`](crate::journal). A commit of another
+//! Each flush writes everything or nothing, see [`driver`](crate::driver). A commit of another
 //! file needs two of them. If the program is killed in between, the next one that opens the file
 //! finishes the commit: [`MARK`] in the file has the name of the draft, which has all new data.
 
+use super::{FileState, H5, H5File, H5Group, OBJECT_BYTES, flush, open_group, text};
 #[cfg(unix)]
-use super::journal;
-use super::{FileState, H5, H5File, H5Group, OBJECT_BYTES, open_group, text};
+use super::{driver, journal::in_temp};
 use anndata::backend::{
-    DraftOp, Replacement, is_abandoned, is_draft_name, new_draft_name, remove_abandoned, sibling,
+    DraftOp, Replacement, is_draft_name, new_draft_name, remove_abandoned, sibling,
 };
 use anyhow::{Context, Result, ensure};
 use hdf5::{
@@ -66,20 +66,22 @@ impl Drop for Remove {
 
 impl H5Draft {
     pub(super) fn new(target: &H5File) -> Result<Self> {
-        let path = PathBuf::from(target.file.filename());
         target.state.is_first_draft();
-        remove_abandoned(&path);
-        let path = sibling(&path, &new_draft_name());
-        debug_assert!(!is_abandoned(&path.to_string_lossy()));
-        let (path, file) = match create(&path) {
-            Ok(file) => (path, file),
-            Err(error) => {
-                // Folders can be read-only
-                let name = path.file_name().unwrap_or_default();
-                let path = std::env::temp_dir().join(name);
+        let places = draft_places(target)?;
+        for x in &places {
+            remove_abandoned(x);
+        }
+        let name = new_draft_name();
+        let mut paths = places.iter().map(|x| sibling(x, &name));
+        let path = paths.next().context("no place for drafts")?;
+        let (path, file) = match (create(&path), paths.next()) {
+            (Ok(file), _) => (path, file),
+            // Folders can be read-only
+            (Err(error), Some(path)) => {
                 let file = create(&path).map_err(|_| error);
                 (path, file.context("cannot write next to the file")?)
             }
+            (Err(error), None) => return Err(error),
         };
         let path = Remove {
             path,
@@ -97,7 +99,9 @@ impl H5Draft {
     pub(super) fn new_inside(target: &H5File) -> Result<Self> {
         let state = &target.state;
         if state.is_first_draft() {
-            remove_abandoned(&PathBuf::from(target.file.filename()));
+            draft_places(target)?
+                .iter()
+                .for_each(|x| remove_abandoned(x));
         }
         state.reserve(&target.file, OBJECT_BYTES)?;
         let _change = state.change();
@@ -110,10 +114,20 @@ impl H5Draft {
     }
 }
 
+/// Paths that drafts are a [`sibling`] of.
+fn draft_places(target: &H5File) -> Result<Vec<PathBuf>> {
+    let path = PathBuf::from(target.file.filename());
+    #[cfg(unix)]
+    let in_temp = Some(in_temp(&std::fs::metadata(&path)?));
+    #[cfg(not(unix))]
+    let in_temp = None;
+    Ok([path].into_iter().chain(in_temp).collect())
+}
+
 /// A file for a draft.
 fn create(path: &Path) -> Result<File> {
     #[cfg(unix)]
-    return journal::open(path, &journal::Mode::CreateTemporary);
+    return driver::open(path, &driver::Mode::CreateTemporary);
     #[cfg(not(unix))]
     Ok(File::create_excl(path)?)
 }
@@ -121,7 +135,7 @@ fn create(path: &Path) -> Result<File> {
 /// Whether flushes write everything or nothing.
 fn is_atomic(file: &File) -> bool {
     #[cfg(unix)]
-    return journal::is_used_for(file);
+    return driver::is_used_for(file);
     #[cfg(not(unix))]
     false
 }
@@ -176,21 +190,24 @@ impl SideFile {
     fn commit(mut self, changes: &[Replacement], target: &H5File) -> Result<()> {
         let (from, to, state) = (&self.file.file, &target.file, &target.state);
         set_mark(from, &Replacement::to_json(changes)?)?;
-        from.flush()?;
+        flush(from)?;
         let _commit = state.lock_commits();
+        repeat_failed(to, state)?;
         state.reserve(to, from.size() + text::copied_bytes(from)?)?;
 
         let _change = state.change();
         let name = self.path.path.file_name().unwrap_or_default();
         self.path.is_needed = true;
+        state.set_failed(Some(self.path.path.clone()));
         set_mark(to, name.to_str().context("non-UTF-8 path")?.as_bytes())?;
         if !is_atomic(to) {
-            to.flush()?;
+            flush(to)?;
         }
         apply(from, to, state, changes).with_context(|| {
             let path = self.path.path.display();
             format!("the change is incomplete, opening the file again finishes it from {path}")
         })?;
+        state.set_failed(None);
         self.path.is_needed = false;
         Ok(())
     }
@@ -200,6 +217,7 @@ impl SideFile {
 fn commit_inside(hidden: &Group, changes: &[Replacement], target: &H5File) -> Result<()> {
     let (to, state) = (&target.file, &target.state);
     let _commit = state.lock_commits();
+    repeat_failed(to, state)?;
     state.reserve(to, OBJECT_BYTES)?;
     let _change = state.change();
     // Open objects are only deleted when they are closed
@@ -217,31 +235,62 @@ fn commit_inside(hidden: &Group, changes: &[Replacement], target: &H5File) -> Re
             move_link(hidden, &x.name, to, &x.target)?;
         }
     }
-    Ok(to.flush()?)
+    flush(to)
 }
 
 /// Finish the commit of a killed program.
-pub(super) fn finish(file: &H5File) -> Result<()> {
-    if get_mark(&file.file)?.is_none() {
+pub(super) fn finish(file: &File, state: &FileState) -> Result<()> {
+    if get_mark(file)?.is_none() {
         return Ok(());
     }
     // Can be a commit of another thread
-    let _commit = file.state.lock_commits();
-    let Some(name) = get_mark(&file.file)? else {
+    let _commit = state.lock_commits();
+    let Some(name) = get_mark(file)? else {
         return Ok(());
     };
-    let path = PathBuf::from(file.file.filename());
-    let name = String::from_utf8_lossy(&name);
+    finish_marked(file, state, &name)
+}
+
+/// Finish a commit of this program that failed. Otherwise the next one would replace its mark, or
+/// it would undo a later change when the file is opened.
+pub(super) fn finish_failed(location: &Location, state: &FileState) -> Result<()> {
+    if state.failed().is_none() {
+        return Ok(());
+    }
+    let _commit = state.lock_commits();
+    repeat_failed(&location.file()?, state)
+}
+
+/// During another commit.
+fn repeat_failed(file: &File, state: &FileState) -> Result<()> {
+    let Some(draft) = state.failed() else {
+        return Ok(());
+    };
+    if let Some(name) = get_mark(file)? {
+        return finish_marked(file, state, &name);
+    }
+    // Only the last flush failed
+    flush(file)?;
+    state.set_failed(None);
+    let _ = std::fs::remove_file(draft);
+    Ok(())
+}
+
+/// `name`: of the draft.
+fn finish_marked(file: &File, state: &FileState, name: &[u8]) -> Result<()> {
+    let path = PathBuf::from(file.filename());
+    let name = String::from_utf8_lossy(name);
     let Some(draft) = find_draft(&path, &name) else {
         warn!(
             "data of {} can be missing: a change was interrupted, and {name} with the new data is \
              gone",
             path.display(),
         );
+        state.set_failed(None);
         return Ok(());
     };
     ensure!(
-        file.state.is_writable(),
+        state.is_writable(),
         "a change of {} was interrupted. Open it once for writing to finish it from {}",
         path.display(),
         draft.display()
@@ -254,10 +303,10 @@ pub(super) fn finish(file: &H5File) -> Result<()> {
         let from = File::open(&draft.path)?;
         let changes = get_mark(&from)?.context("no list of changes")?;
         let bytes = from.size() + text::copied_bytes(&from)?;
-        file.state.reserve(&file.file, bytes)?;
-        let _change = file.state.change();
+        state.reserve(file, bytes)?;
+        let _change = state.change();
         let changes = Replacement::from_json(&changes)?;
-        apply(&from, &file.file, &file.state, &changes)
+        apply(&from, file, state, &changes)
     };
     finish().with_context(|| {
         let draft = draft.path.display();
@@ -266,6 +315,7 @@ pub(super) fn finish(file: &H5File) -> Result<()> {
             path.display()
         )
     })?;
+    state.set_failed(None);
     draft.is_needed = false;
     Ok(())
 }
@@ -293,7 +343,7 @@ fn apply(from: &File, to: &File, state: &FileState, changes: &[Replacement]) -> 
         state.delete(|| to.unlink(&x.target))?;
     }
     // Before the space of the old data is used
-    to.flush()?;
+    flush(to)?;
 
     let hidden = hidden_group(to)?;
     for x in changes {
@@ -307,15 +357,16 @@ fn apply(from: &File, to: &File, state: &FileState, changes: &[Replacement]) -> 
         }
     }
     to.delete_attr(MARK)?;
-    Ok(to.flush()?)
+    flush(to)
 }
 
 /// Move an element that is complete to where readers find it.
 pub(super) fn adopt(to: &Group, state: &FileState, hidden: &Group, name: &str) -> Result<()> {
+    finish_failed(to, state)?;
     state.reserve(to, OBJECT_BYTES)?;
     let _change = state.change();
     move_link(hidden, name, to, name)?;
-    Ok(to.file()?.flush()?)
+    flush(to)
 }
 
 fn set_mark(file: &File, value: &[u8]) -> Result<()> {
@@ -498,11 +549,15 @@ mod tests {
     }
 
     fn commit(file: &H5File, step: i32) {
-        let root = file.open_group("/").unwrap();
+        try_commit(file, step).unwrap();
+    }
+
+    fn try_commit(file: &H5File, step: i32) -> Result<()> {
+        let root = file.open_group("/")?;
         match step {
             // Two at once, one of them new, and a part stays
             0 => {
-                let draft = file.new_draft(None).unwrap();
+                let draft = file.new_draft(None)?;
                 assert!(draft.side.is_some());
                 let new = draft.group().new_group("0").unwrap();
                 write(&new, "x", 10);
@@ -510,29 +565,29 @@ mod tests {
                 drop(new);
                 write(draft.group(), "1", 10);
                 let changes = [change("0", "a", Some("index")), change("1", "new", None)];
-                draft.commit(&changes).unwrap();
+                draft.commit(&changes)
             }
             // Its text can share its space with the attributes of others
             1 => {
-                let draft = file.new_draft(None).unwrap();
+                let draft = file.new_draft(None)?;
                 write_text(draft.group(), "0", 11, 1_000);
-                draft.commit(&[change("0", "a/names", None)]).unwrap();
+                draft.commit(&[change("0", "a/names", None)])
             }
             2 => {
                 let draft = file.new_draft(Some("small")).unwrap();
                 assert!(draft.side.is_none());
                 write_text(draft.group(), "0", 12, 20);
-                draft.commit(&[change("0", "small", None)]).unwrap();
+                draft.commit(&[change("0", "small", None)])
             }
             3 => {
                 let hidden = file.new_hidden_group().unwrap().unwrap();
                 write(&hidden, "added", 13);
-                file.adopt(&hidden, "added").unwrap();
+                file.adopt(&hidden, "added")
             }
-            4 => root.delete("other").unwrap(),
+            4 => root.delete("other"),
             _ => {
                 let mut group = file.open_group("a").unwrap();
-                group.new_attr("text", "x".repeat(10_000)).unwrap();
+                group.new_attr("text", "x".repeat(10_000))
             }
         }
     }
@@ -541,7 +596,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn test_stop_everywhere() {
-        use crate::journal::tests::stop_everywhere;
+        use crate::driver::tests::stop_everywhere;
         use hdf5::file::LibraryVersion::{Earliest, V18, V110};
 
         let run = |versions: (_, _), steps: &[i32], n_before: i32| {
@@ -607,6 +662,74 @@ mod tests {
                 run(versions, &[step], 0);
                 // With free space and text from other changes
                 run(versions, &[step], 4);
+            }
+        }
+    }
+
+    /// Any change on the disk fails once. Nothing is missing after the next commit.
+    #[cfg(unix)]
+    #[test]
+    fn test_fail_everywhere() {
+        use crate::driver::tests::fail_at;
+
+        let find = |state: &[(String, i32)], name: &str| {
+            let mut found = state.iter().filter(|x| x.0 == name);
+            found.next().map(|x| x.1)
+        };
+        for (step, name, old, new) in [
+            (0, "a/x", Some(1), Some(10)),
+            (1, "a/names", Some(3), Some(11)),
+            (2, "small", Some(4), Some(12)),
+            (3, "added", None, Some(13)),
+            (4, "other", Some(5), None),
+        ] {
+            for later in [1, 2, 3] {
+                for n in 0.. {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("x.h5");
+                    let file = H5::new(&path).unwrap();
+                    let a = file.new_group("a").unwrap();
+                    write(&a, "x", 1);
+                    write(&a, "index", 2);
+                    write_text(&a, "names", 3, 1_000);
+                    let root = file.open_group("/").unwrap();
+                    write_text(&root, "small", 4, 10);
+                    write(&root, "other", 5);
+                    drop((a, root));
+                    file.close().unwrap();
+
+                    let file = H5::open_rw(&path).unwrap();
+                    let mut result = Ok(());
+                    let is_failing = fail_at(n, false, || result = try_commit(&file, step));
+                    let is_ok = result.is_ok();
+                    assert!(is_ok || is_failing, "{result:?}");
+                    if later != step && !(later == 1 && step == 0) {
+                        commit(&file, later);
+                    }
+                    file.close().unwrap();
+                    let file = H5::open_rw(&path).unwrap();
+                    let found = state(&file);
+                    let value = find(&found, name);
+                    assert!(
+                        value == new || (!is_ok && value == old),
+                        "{step} {n} {found:?}"
+                    );
+                    let expected = match later {
+                        1 => ("a/names", 11),
+                        2 => ("small", 12),
+                        _ => ("added", 13),
+                    };
+                    if later != step && !(later == 1 && step == 0) {
+                        assert_eq!(find(&found, expected.0), Some(expected.1));
+                    }
+                    assert_eq!(find(&found, "a/index"), Some(2));
+                    assert!(!has_mark(&file.file).unwrap());
+                    file.close().unwrap();
+                    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+                    if !is_failing {
+                        break;
+                    }
+                }
             }
         }
     }

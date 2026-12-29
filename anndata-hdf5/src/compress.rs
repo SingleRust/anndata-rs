@@ -15,7 +15,12 @@ use hdf5::{
     datatype::Datatype,
     filters::{Blosc, BloscShuffle, Filter},
 };
-use hdf5_sys::{h5::herr_t, h5::hsize_t, h5d::H5Dwrite_chunk, h5i::hid_t, h5p::H5P_DEFAULT};
+use hdf5_sys::{
+    h5::{herr_t, hsize_t},
+    h5d::{H5D_fill_value_t, H5Dwrite_chunk},
+    h5i::hid_t,
+    h5p::{H5P_DEFAULT, H5Pfill_value_defined},
+};
 use ndarray::{ArrayView, Axis, IxDyn};
 use rayon::prelude::*;
 use std::{ffi::CStr, ops::Range, os::raw::c_int, panic::resume_unwind, thread};
@@ -27,6 +32,24 @@ unsafe extern "C" {
         offset: *const hsize_t,
         size: *mut hsize_t,
     ) -> herr_t;
+}
+
+/// Whether partial edge chunks skip the filters. Not in their filter mask.
+pub(crate) fn stores_partial_chunks_unfiltered(dataset: &Dataset) -> Option<bool> {
+    let plist = dataset.create_plist().ok()?;
+    let mut options = 0;
+    // SAFETY: `plist` is a live property list.
+    let status = unsafe { hdf5_sys::h5p::H5Pget_chunk_opts(plist.id(), &raw mut options) };
+    (status >= 0).then_some(options != 0)
+}
+
+/// Unused parts of chunks are zeros here.
+fn has_fill_value(dataset: &Dataset) -> Option<bool> {
+    let plist = dataset.create_plist().ok()?;
+    let mut value = H5D_fill_value_t::H5D_FILL_VALUE_ERROR;
+    // SAFETY: `plist` is a live property list.
+    let status = unsafe { H5Pfill_value_defined(plist.id(), &raw mut value) };
+    (status >= 0).then_some(value == H5D_fill_value_t::H5D_FILL_VALUE_USER_DEFINED)
 }
 
 /// Smaller parts are written by HDF5.
@@ -71,6 +94,8 @@ impl<'a> ChunkWriter<'a> {
         };
         if chunk.iter().product::<usize>() * size_of::<T>() > MAX_CHUNK_BYTES
             || dataset.dtype().ok()? != Datatype::from_type::<T>().ok()?
+            || stores_partial_chunks_unfiltered(dataset)?
+            || has_fill_value(dataset)?
         {
             return None;
         }

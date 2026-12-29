@@ -1,8 +1,8 @@
 use crate::data::utils::array_major_minor_index_default;
 use crate::data::utils::to_usize;
 use crate::data::{
-    ArrayData, Data, DataFrameIndex, DynArray, DynIndSparseMatrix, DynSparseMatrix, Element,
-    Stackable,
+    ArrayData, CsrNonCanonical, Data, DataFrameIndex, DynArray, DynCsrNonCanonical,
+    DynIndSparseMatrix, DynSparseMatrix, Element,
 };
 use crate::{AnnDataOp, ArrayElemOp, AxisArraysOp, ElemCollectionOp, HasShape};
 use anyhow::{Context, Result, bail, ensure};
@@ -27,13 +27,14 @@ pub enum JoinType {
 ///
 /// This function concatenates multiple `AnnData` objects along the observation axis (`obs`),
 /// aligning the variable axis (`var`) according to the specified join type (inner or outer).
+/// Values of variables that an object doesn't have are 0, also in dense arrays.
 /// It also concatenates associated data structures such as `obsm`, `obsp`, `layers`, and shared `uns` elements.
 ///
 /// # Arguments
 /// - `adatas`: A non-empty slice of `AnnData` objects to concatenate.
 /// - `join`: The type of join to perform on the variables (`var`).
-/// - `label`: An optional label for the keys column in `obs`.
-/// - `keys`: An optional slice of keys to label each `AnnData` object in `obs`.
+/// - `label`: The column in `obs` for the keys.
+/// - `keys`: A key for each `AnnData` object. With a `label` only, these are numbers from 0.
 /// - `out`: The output `AnnData` object to store the concatenated result.
 ///
 /// # Errors
@@ -50,9 +51,13 @@ pub fn concat<A: AnnDataOp, O: AnnDataOp, S: ToString>(
         .map_err(|_| anyhow::anyhow!("need at least one AnnData object to concatenate"))?;
 
     // Concatenate var_names
-    let common_vars = adatas
-        .iter1()
-        .map(|x| anyhow::Ok(var_names(x)?.into_iter().collect::<IndexSet<_>>()));
+    let common_vars = adatas.iter1().map(|x| {
+        let names = var_names(x)?;
+        let n = names.len();
+        let names: IndexSet<_> = names.into_iter().collect();
+        ensure!(names.len() == n, "the names in 'var' must be unique");
+        Ok(names)
+    });
     let common_vars: IndexSet<String> = match join {
         JoinType::Inner => common_vars.reduce(|a, b| Ok(a?.intersection(&b?).cloned().collect())),
         JoinType::Outer => common_vars.reduce(|a, b| Ok(a?.union(&b?).cloned().collect())),
@@ -95,7 +100,7 @@ fn concat_vars<A: AnnDataOp, O: AnnDataOp>(
                 .iter()
                 .map(|s| align_series(s, &var_names, common_vars))
                 .try_collect()?;
-            Ok(DataFrame::new_infer_height(columns)?)
+            Ok(DataFrame::new(common_vars.len(), columns)?)
         })
         .reduce(|a, b| {
             let mut a = a?;
@@ -119,22 +124,108 @@ fn concat_obs<A: AnnDataOp, O: AnnDataOp, S: ToString>(
         .flatten_ok()
         .try_collect()?;
     out.set_obs_names(obs_names)?;
-    let mut dfs: Vec<DataFrame> = adatas.iter().map(AnnDataOp::read_obs).try_collect()?;
+    let mut dfs: Vec<DataFrame> = adatas
+        .iter()
+        .map(|x| {
+            let obs = x.read_obs()?;
+            if obs.width() == 0 {
+                return Ok(DataFrame::new(x.n_obs()?, vec![])?);
+            }
+            anyhow::Ok(obs)
+        })
+        .try_collect()?;
+    let keys = match keys {
+        Some(keys) => Some(keys.iter().map(ToString::to_string).collect_vec()),
+        None => label.map(|_| (0..dfs.len()).map(|i| i.to_string()).collect()),
+    };
     if let Some(keys) = keys {
-        for (df, key) in dfs.iter_mut().zip_eq(keys.iter()) {
-            let s = Series::new(
-                label.unwrap_or("label").into(),
-                vec![key.to_string(); df.height()],
-            );
+        ensure!(
+            keys.len() == dfs.len(),
+            "expecting a key for each of the {} objects, but got {}",
+            dfs.len(),
+            keys.len()
+        );
+        for (df, key) in dfs.iter_mut().zip(keys) {
+            let s = Series::new(label.unwrap_or("label").into(), vec![key; df.height()]);
             df.insert_column(0, s.into())?;
         }
     }
+    let names = dfs.iter().map(|x| {
+        let names = x.get_column_names_owned();
+        names.into_iter().collect::<IndexSet<_>>()
+    });
+    let names = match join {
+        JoinType::Inner => names.reduce(|a, b| a.intersection(&b).cloned().collect()),
+        JoinType::Outer => names.reduce(|a, b| a.union(&b).cloned().collect()),
+    }
+    .unwrap_or_default();
+    if names.is_empty() {
+        return Ok(());
+    }
+    for name in &names {
+        cast_to_same(&mut dfs, name).with_context(|| format!("cannot join obs['{name}']"))?;
+    }
+    if let JoinType::Inner = join {
+        for df in &mut dfs {
+            *df = df.select(names.iter().cloned())?;
+        }
+    }
     // Not lazy, which uses the thread pool of polars and hangs in forked processes.
-    let df_obs = match join {
-        JoinType::Inner => Stackable::vstack(dfs.into_iter())?,
-        JoinType::Outer => concat_df_diagonal(&dfs)?,
+    out.set_obs(concat_df_diagonal(&dfs)?)
+}
+
+/// The type that holds the values of both. Like in numpy, `f64` for `u64` with signed integers.
+fn common_type(a: &DataType, b: &DataType) -> Result<DataType> {
+    use DataType::{Boolean, Categorical, Float32, Float64, Int16, Int32, Int64, Null, String};
+    let bits = |x: &DataType| match x {
+        DataType::Int8 | DataType::UInt8 => 8,
+        Int16 | DataType::UInt16 => 16,
+        Int32 | DataType::UInt32 | Float32 => 32,
+        _ => 64,
     };
-    out.set_obs(df_obs)?;
+    Ok(match (a, b) {
+        (a, b) if a == b => a.clone(),
+        (Null, x) | (x, Null) => x.clone(),
+        (String | Categorical(_, _), String | Categorical(_, _)) => String,
+        (Boolean, x) | (x, Boolean) if x.is_primitive_numeric() => x.clone(),
+        (a, b) if !a.is_primitive_numeric() || !b.is_primitive_numeric() => {
+            bail!("the types {a} and {b} do not fit together")
+        }
+        (Float32, x) | (x, Float32) if x.is_integer() && bits(x) < 32 => Float32,
+        (a, b) if a.is_float() || b.is_float() => Float64,
+        (a, b) if a.is_signed_integer() == b.is_signed_integer() => {
+            if bits(a) > bits(b) { a } else { b }.clone()
+        }
+        (a, b) => {
+            let (signed, unsigned) = if a.is_signed_integer() {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            match bits(signed).max(2 * bits(unsigned)) {
+                16 => Int16,
+                32 => Int32,
+                64 => Int64,
+                _ => Float64,
+            }
+        }
+    })
+}
+
+/// Give the column `name` the same type in all frames that have it.
+fn cast_to_same(dfs: &mut [DataFrame], name: &str) -> Result<()> {
+    let columns = dfs.iter().filter_map(|x| x.column(name).ok());
+    let mut dtypes = columns.map(|x| x.dtype().clone());
+    let first = dtypes.next().context("no such column")?;
+    let dtype = dtypes.try_fold(first, |a, b| common_type(&a, &b))?;
+    for df in dfs {
+        if let Some(i) = df.get_column_index(name)
+            && df.columns()[i].dtype() != &dtype
+        {
+            let column = df.columns()[i].cast(&dtype)?;
+            df.replace_column(i, column)?;
+        }
+    }
     Ok(())
 }
 
@@ -267,11 +358,13 @@ fn merge_df(this: &mut DataFrame, other: &DataFrame) -> Result<()> {
                 })
                 .collect::<Vec<_>>();
             let dtype = match (this_s.dtype(), other_s.dtype()) {
-                (DataType::Categorical(_, _), _) => this_s.dtype(),
-                (_, DataType::Categorical(_, _)) => other_s.dtype(),
-                _ => this_s.dtype(),
+                (DataType::Categorical(_, _), _) => this_s.dtype().clone(),
+                (_, DataType::Categorical(_, _)) => other_s.dtype().clone(),
+                (a, b) => {
+                    common_type(a, b).with_context(|| format!("cannot join var['{name}']"))?
+                }
             };
-            let new_column = match dtype {
+            let new_column = match &dtype {
                 DataType::Categorical(_, _) => {
                     let mut builder: CategoricalChunkedBuilder<Categorical32Type> =
                         CategoricalChunkedBuilder::new(name.clone(), dtype.clone());
@@ -284,7 +377,7 @@ fn merge_df(this: &mut DataFrame, other: &DataFrame) -> Result<()> {
                     }
                     builder.finish().into_series()
                 }
-                _ => Series::from_any_values_and_dtype(name.clone(), &new_column, dtype, false)?,
+                _ => Series::from_any_values_and_dtype(name.clone(), &new_column, &dtype, false)?,
             };
             this.replace_column(i, new_column.into())?;
         } else {
@@ -351,8 +444,24 @@ fn index_array(
         };
     }
 
+    let shape = (row_indices.len(), col_indices.len());
     macro_rules! fun_csr {
-        ($variant:ident, $value:expr) => {{ DynSparseMatrix::$variant(index_csr(row_indices, col_indices, &$value)?) }};
+        ($variant:ident, $value:expr) => {{
+            let indptr = $value.indptr();
+            let indptr = indptr.as_slice().context("invalid sparse matrix")?;
+            let source = (indptr, $value.indices(), $value.data());
+            let (indptr, indices, data) =
+                index_csr(row_indices, col_indices, source, $value.cols())?;
+            DynSparseMatrix::$variant(CsMatI::new(shape, indptr, indices, data))
+        }};
+    }
+
+    macro_rules! fun_unsorted {
+        ($variant:ident, $value:expr) => {{
+            let (indptr, indices, data) =
+                index_csr(row_indices, col_indices, $value.csr_data(), $value.ncols())?;
+            CsrNonCanonical::from_csr_data(shape.0, shape.1, indptr, indices, data)?.into()
+        }};
     }
 
     macro_rules! fun_ind {
@@ -365,6 +474,9 @@ fn index_array(
     Ok(match arr {
         ArrayData::Array(x) => crate::macros::dyn_map!(x, DynArray, fun_array),
         ArrayData::CsrMatrix(x) => crate::macros::dyn_index_map!(x, DynIndSparseMatrix, fun_ind),
+        ArrayData::CsrNonCanonical(x) => {
+            crate::macros::dyn_map!(x, DynCsrNonCanonical, fun_unsorted)
+        }
         x => bail!("concatenating X of type {} is not supported", x.data_type()),
     })
 }
@@ -372,23 +484,18 @@ fn index_array(
 fn index_csr<N: Clone, T: SpIndex>(
     row_indices: &[Option<usize>],
     col_indices: &[Option<usize>],
-    matrix: &CsMatI<N, T, u64>,
-) -> Result<CsMatI<N, T, u64>> {
-    debug_assert!(matrix.is_csr());
-
+    (matrix_indptr, matrix_indices, matrix_data): (&[u64], &[T], &[N]),
+    n_cols: usize,
+) -> Result<(Vec<u64>, Vec<T>, Vec<N>)> {
     // Map each source column to its position(s) in the aligned output. Missing
     // output columns have no source entry and therefore remain all-zero.
-    let mut col_mapping = vec![Vec::new(); matrix.cols()];
+    let mut col_mapping = vec![Vec::new(); n_cols];
     for (output_col, source_col) in col_indices.iter().enumerate() {
         if let Some(source_col) = source_col {
             col_mapping[*source_col].push(output_col);
         }
     }
 
-    let matrix_indptr = matrix.indptr();
-    let matrix_indptr = matrix_indptr
-        .as_slice()
-        .context("index_csr can only handle contiguous indptr")?;
     let mut output_indptr = Vec::with_capacity(row_indices.len() + 1);
     let mut output_indices = Vec::new();
     let mut output_data = Vec::new();
@@ -402,9 +509,8 @@ fn index_csr<N: Clone, T: SpIndex>(
             row.clear();
 
             for i in start..end {
-                let source_col = matrix.indices()[i].index();
-                for &output_col in &col_mapping[source_col] {
-                    row.push((output_col, matrix.data()[i].clone()));
+                for &output_col in &col_mapping[matrix_indices[i].index()] {
+                    row.push((output_col, matrix_data[i].clone()));
                 }
             }
 
@@ -412,19 +518,15 @@ fn index_csr<N: Clone, T: SpIndex>(
             // CSR ordering after remapping the column indices.
             row.sort_by_key(|(col, _)| *col);
             for (col, value) in row.drain(..) {
-                output_indices.push(T::from_usize(col));
+                let col = T::try_from_usize(col).context("too many columns for the index type")?;
+                output_indices.push(col);
                 output_data.push(value);
             }
         }
         output_indptr.push(output_indices.len() as u64);
     }
 
-    Ok(CsMatI::new(
-        (row_indices.len(), col_indices.len()),
-        output_indptr,
-        output_indices,
-        output_data,
-    ))
+    Ok((output_indptr, output_indices, output_data))
 }
 
 /// Reads one array per object with `get` and aligns its columns to `common_vars`.

@@ -5,15 +5,16 @@
 //! - Loaded parts are used again for a while, see [`LIMITS`].
 //!   Changes by other programs can stay unseen for that long.
 
-use super::{RUNTIME, TokioBlockOn, ZarrDataset, ZarrGroup, select};
+use super::{METADATA, RUNTIME, TokioBlockOn, ZarrDataset, ZarrGroup, is_metadata, select};
 use anndata::backend::{BackendData, DatasetOp, GroupOp, Value};
 use anndata::data::utils::to_usize;
 use anndata::data::{SelectInfoBounds, SelectInfoElem, SelectInfoElemBounds};
 use anyhow::Result;
+use futures::StreamExt;
 use ndarray::{Array, ArrayD, Axis, Dimension, Ix1};
 use object_store::{Error, GetOptions, GetRange, ObjectStore, ObjectStoreExt, path::Path};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Range,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
@@ -162,6 +163,9 @@ struct State {
     planned: HashMap<StoreKey, Vec<Request>>,
     /// Names in the root folder, valid until then.
     root: Option<(Instant, HashSet<String>)>,
+    /// Prefixes whose metadata is written last, see [`RemoteStore::hide`].
+    hidden: Vec<String>,
+    held: BTreeMap<StoreKey, Bytes>,
     can_list: bool,
     is_v2: bool,
     bytes: usize,
@@ -182,6 +186,8 @@ impl State {
             streams: HashMap::new(),
             planned: HashMap::new(),
             root: None,
+            hidden: Vec::new(),
+            held: BTreeMap::new(),
             can_list: true,
             is_v2: false,
             bytes: 0,
@@ -206,6 +212,11 @@ impl State {
                 (bytes, segment)
             })
         })
+    }
+
+    /// See [`RemoteStore::hide`].
+    fn is_hidden(&self, path: &str) -> bool {
+        self.hidden.iter().any(|x| path.starts_with(x))
     }
 
     fn is_missing(&self, key: &StoreKey) -> bool {
@@ -662,6 +673,9 @@ impl RemoteStore {
         let (folder, name) = key.as_str().rsplit_once('/').unwrap_or(("", key.as_str()));
         let is_in_root = !folder.is_empty() && !folder.contains('/');
         let state = self.shared.lock();
+        if let Some(bytes) = state.held.get(key) {
+            return Ok(Some(bytes.clone()));
+        }
         let root = state.root.as_ref().filter(|x| Instant::now() < x.0);
         if is_in_root && root.is_some_and(|x| !x.1.contains(folder)) {
             return Ok(None);
@@ -686,20 +700,217 @@ impl RemoteStore {
             self.shared.lock().is_v2 = true;
         }
         if bytes.is_none() && needs_list {
-            let names = self.store.list_dir(&StorePrefix::root());
-            let end = Instant::now() + self.shared.limits.keep;
-            let mut state = self.shared.lock();
-            // Reading can be allowed without listing
-            state.can_list = names.is_ok();
-            if let Ok(names) = names
-                && state.writes == writes
-            {
-                let names = names.prefixes().iter();
-                let names = names.map(|x| x.as_str().trim_matches('/').to_owned());
-                state.root = Some((end, names.collect()));
-            }
+            self.list_root(writes);
         }
         Ok(bytes)
+    }
+
+    /// `writes`: before this.
+    fn list_root(&self, writes: u64) {
+        let names = self.store.list_dir(&StorePrefix::root());
+        let end = Instant::now() + self.shared.limits.keep;
+        let mut state = self.shared.lock();
+        // Reading can be allowed without listing
+        state.can_list = names.is_ok();
+        if let Ok(names) = names
+            && state.writes == writes
+        {
+            let has = |file: &str| names.keys().iter().any(|x| x.as_str() == file);
+            state.is_v2 |= has(".zgroup") && !has("zarr.json");
+            let names = names.prefixes().iter();
+            let names = names.map(|x| x.as_str().trim_matches('/').to_owned());
+            state.root = Some((end, names.collect()));
+        }
+    }
+
+    /// Folders in the store. Empty if the server does not allow listing them.
+    pub(crate) fn names_in_root(&self) -> Result<Vec<String>, StorageError> {
+        self.check_process()?;
+        let state = self.shared.lock();
+        let (writes, can_list) = (state.writes, state.can_list);
+        drop(state);
+        if can_list {
+            self.list_root(writes);
+        }
+        let state = self.shared.lock();
+        let names = state.root.iter().flat_map(|x| x.1.iter().cloned());
+        Ok(names.collect())
+    }
+
+    /// From the consolidated metadata, for servers that cannot list. `None` if there is none.
+    fn names_in_metadata(
+        &self,
+        prefix: &StorePrefix,
+    ) -> Result<Option<StoreKeysPrefixes>, StorageError> {
+        let read = |name: &str| {
+            let bytes = self.read(&StoreKey::new(name).map_err(other)?, &Part::Full)?;
+            let value = bytes.map(|x| serde_json::from_slice::<serde_json::Value>(&x));
+            value.transpose().map_err(other)
+        };
+        let mut paths = Vec::new();
+        if let Some(root) = read("zarr.json")? {
+            let elements = root.pointer("/consolidated_metadata/metadata");
+            let Some(elements) = elements.and_then(|x| x.as_object()) else {
+                return Ok(None);
+            };
+            paths.extend(elements.keys().cloned());
+        } else if let Some(root) = read(".zmetadata")? {
+            let files = root.pointer("/metadata").and_then(|x| x.as_object());
+            let files = files.into_iter().flat_map(|x| x.keys());
+            paths.extend(files.filter_map(|x| Some(x.rsplit_once('/')?.0.to_owned())));
+        } else {
+            return Ok(None);
+        }
+        let names: BTreeSet<_> = paths
+            .iter()
+            .filter_map(|x| x.strip_prefix(prefix.as_str())?.split('/').next())
+            .collect();
+        let prefixes = names
+            .into_iter()
+            .map(|x| StorePrefix::new(format!("{}{x}/", prefix.as_str())));
+        let prefixes = prefixes.collect::<Result<_, _>>().map_err(other)?;
+        Ok(Some(StoreKeysPrefixes::new(vec![], prefixes)))
+    }
+
+    /// Time since an object was written.
+    pub(crate) fn age(&self, key: &StoreKey) -> Result<Option<Duration>, StorageError> {
+        self.check_process()?;
+        let path = Path::from(key.as_str());
+        match RUNTIME.block_on(self.shared.objects.head(&path)) {
+            Ok(x) => {
+                let time = std::time::SystemTime::from(x.last_modified);
+                Ok(Some(time.elapsed().unwrap_or_default()))
+            }
+            Err(Error::NotFound { .. }) => Ok(None),
+            Err(error) => Err(other(error)),
+        }
+    }
+
+    /// Of several elements at the same time.
+    pub(crate) fn load_metadata(&self, names: &[String]) -> Result<(), StorageError> {
+        self.check_process()?;
+        let is_v2 = self.shared.lock().is_v2;
+        let files = if is_v2 {
+            &METADATA[1..]
+        } else {
+            &METADATA[..1]
+        };
+        let mut wanted = Vec::new();
+        for name in names {
+            for file in files {
+                wanted.push(Wanted {
+                    key: StoreKey::new(format!("{name}/{file}")).map_err(other)?,
+                    part: Part::Full,
+                    n_reads: 1,
+                });
+            }
+        }
+        drop(self.load(wanted));
+        Ok(())
+    }
+
+    /// Keep the metadata of the element at `path` here until [`Self::show`], so that nobody
+    /// reads an element without all its data.
+    pub(crate) fn hide(&self, path: &str) -> Result<(), StorageError> {
+        let mut root = None;
+        if path.is_empty() {
+            // Of a new store. Other elements are not there yet
+            self.set(&unfinished()?, Bytes::from_static(b"{}"))?;
+            let key = StoreKey::new("zarr.json").map_err(other)?;
+            root = self.metadata(&key)?.map(|x| (key.clone(), x));
+            self.erase(&key)?;
+        }
+        let mut state = self.shared.lock();
+        state.hidden.push(to_prefix(path));
+        state.held.extend(root);
+        Ok(())
+    }
+
+    /// End [`Self::hide`].
+    pub(crate) fn show(&self, path: &str, is_complete: bool) -> Result<(), StorageError> {
+        let prefix = to_prefix(path);
+        let mut state = self.shared.lock();
+        if let Some(i) = state.hidden.iter().position(|x| *x == prefix) {
+            state.hidden.swap_remove(i);
+        }
+        if is_complete && state.is_hidden(&prefix) {
+            return Ok(());
+        }
+        let is_inside = |x: &StoreKey| x.as_str().starts_with(&prefix);
+        let held = std::mem::take(&mut state.held);
+        let (ready, others) = held.into_iter().partition(|x| is_inside(&x.0));
+        state.held = others;
+        drop(state);
+        let ready: BTreeMap<StoreKey, Bytes> = ready;
+        if !is_complete {
+            // What was written of these elements
+            let names = ready.keys().filter_map(|x| {
+                let (name, _) = x.as_str()[prefix.len()..].split_once('/')?;
+                Some(format!("{prefix}{name}/"))
+            });
+            for name in names.collect::<HashSet<_>>() {
+                self.erase_prefix(&StorePrefix::new(name)?)?;
+            }
+            if prefix.is_empty() {
+                self.erase(&unfinished()?)?;
+            }
+            return Ok(());
+        }
+        let is_own = |x: &(StoreKey, Bytes)| !x.0.as_str()[prefix.len()..].contains('/');
+        let (own, inner): (Vec<_>, Vec<_>) = ready.into_iter().partition(is_own);
+        self.write(is_inside, |store| {
+            let values: HashMap<_, _> = inner.iter().map(|x| (x.0.as_str(), &x.1)).collect();
+            let keys: Vec<_> = inner.iter().map(|x| &x.0).collect();
+            let put = |objects: Arc<dyn ObjectStore>, key: String| {
+                let value = values.get(key.as_str()).map(|x| (*x).clone());
+                async move {
+                    let value = value.unwrap_or_default();
+                    objects.put(&Path::from(key), value.into()).await.map(drop)
+                }
+            };
+            self.for_all(&keys, put).map_err(|x| x.1)?;
+            // Attributes before what shows the element
+            let is_attributes = |x: &&(StoreKey, Bytes)| x.0.as_str().ends_with(".zattrs");
+            let (first, last): (Vec<_>, Vec<_>) = own.iter().partition(is_attributes);
+            for (key, value) in first.into_iter().chain(last) {
+                store.set(key, value.clone())?;
+            }
+            if prefix.is_empty() {
+                store.erase(&unfinished()?)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Whether the program that wrote this store was killed.
+    pub(crate) fn is_unfinished(&self) -> Result<bool, StorageError> {
+        Ok(self.get(&unfinished()?)?.is_some())
+    }
+
+    /// Delete an element. If that stops, nobody can read a part of it.
+    pub(crate) fn delete(&self, prefix: &StorePrefix) -> Result<(), StorageError> {
+        self.shared.lock().held.retain(|x, _| !x.has_prefix(prefix));
+        self.write(
+            |x| x.has_prefix(prefix),
+            |store| {
+                let keys = store.list_prefix(prefix)?;
+                let (metadata, data): (Vec<_>, Vec<_>) = keys.iter().partition(|x| is_metadata(x));
+                let is_own = |x: &&StoreKey| !x.as_str()[prefix.as_str().len()..].contains('/');
+                let (own, inner): (Vec<_>, Vec<_>) = metadata.into_iter().partition(is_own);
+                for keys in [own, inner, data] {
+                    let paths = keys.iter().map(|x| Ok(Path::from(x.as_str())));
+                    let paths = futures::stream::iter(paths.collect::<Vec<_>>()).boxed();
+                    let deleted = self.shared.objects.delete_stream(paths);
+                    let is_missing = |x: &Error| matches!(x, Error::NotFound { .. });
+                    for x in RUNTIME.block_on(deleted.collect::<Vec<_>>()) {
+                        x.map(drop)
+                            .or_else(|e| is_missing(&e).then_some(()).ok_or(e))
+                            .map_err(other)?;
+                    }
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Before and after a write, for requests at the same time.
@@ -718,26 +929,49 @@ impl RemoteStore {
     }
 }
 
+/// Only there while a new store is written.
+fn unfinished() -> Result<StoreKey, StorageError> {
+    StoreKey::new(".unfinished").map_err(other)
+}
+
+fn to_prefix(path: &str) -> String {
+    let path = path.trim_matches('/');
+    let end = if path.is_empty() { "" } else { "/" };
+    format!("{path}{end}")
+}
+
 // Commits of drafts
 impl RemoteStore {
     /// Copy the objects of `from` over those of `to`, and delete the others there except in
-    /// `keep`. All are prefixes that end with `/`.
+    /// `keep`. All are prefixes that end with `/`. An error comes with whether nothing is
+    /// changed. Can be repeated after an error.
     pub(crate) fn replace(
         &self,
         from: &str,
         to: &str,
         keep: Option<&str>,
+    ) -> Result<(), (bool, StorageError)> {
+        let mut is_undone = true;
+        let result = self.replace_all(from, to, keep, &mut is_undone);
+        result.map_err(|error| (is_undone, error))
+    }
+
+    fn replace_all(
+        &self,
+        from: &str,
+        to: &str,
+        keep: Option<&str>,
+        is_undone: &mut bool,
     ) -> Result<(), StorageError> {
         let store = self.store()?;
         let new = store.list_prefix(&StorePrefix::new(from)?)?;
+        if new.is_empty() {
+            return Err(other(format!("there is no data in {from}")));
+        }
         let old = store.list_prefix(&StorePrefix::new(to)?)?;
         let target = |x: &StoreKey| StoreKey::new(x.as_str().replacen(from, to, 1));
         let targets = new.iter().map(target).collect::<Result<HashSet<_>, _>>()?;
-        let is_metadata = |x: &&StoreKey| {
-            let name = x.as_str().rsplit('/').next().unwrap_or_default();
-            name == "zarr.json" || name.starts_with(".z")
-        };
-        let (metadata, data): (Vec<_>, Vec<_>) = new.iter().partition(is_metadata);
+        let (metadata, data): (Vec<_>, Vec<_>) = new.iter().partition(|x| is_metadata(x));
         let prefix = StorePrefix::new(to)?;
         let copy = |keys: &[&StoreKey]| {
             self.for_all(keys, |objects, key| async move {
@@ -764,6 +998,7 @@ impl RemoteStore {
         self.write(
             |x| x.has_prefix(&prefix),
             |_| {
+                *is_undone = false;
                 delete(&own)?;
                 if let Err((n_copied, error)) = copy(&data) {
                     // For example if the server does not support it
@@ -771,6 +1006,7 @@ impl RemoteStore {
                         for (key, value) in own.iter().zip(saved) {
                             value.map_or(Ok(()), |value| store.set(key, value))?;
                         }
+                        *is_undone = true;
                     }
                     return Err(error);
                 }
@@ -1165,8 +1401,7 @@ impl ZarrGroup {
 
 impl ReadableStorageTraits for RemoteStore {
     fn get(&self, key: &StoreKey) -> Result<MaybeBytes, StorageError> {
-        let name = key.as_str().rsplit('/').next().unwrap_or_default();
-        if ["zarr.json", ".zarray", ".zgroup", ".zattrs"].contains(&name) {
+        if is_metadata(key) {
             self.metadata(key)
         } else {
             self.read(key, &Part::Full)
@@ -1196,6 +1431,9 @@ impl ReadableStorageTraits for RemoteStore {
     }
 
     fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
+        if let Some(bytes) = self.shared.lock().held.get(key) {
+            return Ok(Some(bytes.len() as u64));
+        }
         self.store()?.size_key(key)
     }
 
@@ -1206,6 +1444,13 @@ impl ReadableStorageTraits for RemoteStore {
 
 impl WritableStorageTraits for RemoteStore {
     fn set(&self, key: &StoreKey, value: Bytes) -> Result<(), StorageError> {
+        self.check_process()?;
+        let mut state = self.shared.lock();
+        if is_metadata(key) && state.is_hidden(key.as_str()) {
+            state.held.insert(key.clone(), value);
+            return Ok(());
+        }
+        drop(state);
         self.write(|x| x == key, |store| store.set(key, value))
     }
 
@@ -1221,10 +1466,12 @@ impl WritableStorageTraits for RemoteStore {
     }
 
     fn erase(&self, key: &StoreKey) -> Result<(), StorageError> {
+        self.shared.lock().held.remove(key);
         self.write(|x| x == key, |store| store.erase(key))
     }
 
     fn erase_prefix(&self, prefix: &StorePrefix) -> Result<(), StorageError> {
+        self.shared.lock().held.retain(|x, _| !x.has_prefix(prefix));
         self.write(|x| x.has_prefix(prefix), |store| store.erase_prefix(prefix))
     }
 
@@ -1243,7 +1490,26 @@ impl ListableStorageTraits for RemoteStore {
     }
 
     fn list_dir(&self, prefix: &StorePrefix) -> Result<StoreKeysPrefixes, StorageError> {
-        self.store()?.list_dir(prefix)
+        let store = self.store()?;
+        let can_list = self.shared.lock().can_list;
+        let found = if can_list {
+            store.list_dir(prefix)?
+        } else if let Some(found) = self.names_in_metadata(prefix)? {
+            found
+        } else {
+            let list = store.list_dir(prefix);
+            list.map_err(|e| other(format!("no consolidated metadata, and no list: {e}")))?
+        };
+        let state = self.shared.lock();
+        let held = state.held.keys().filter_map(|x| {
+            let (name, _) = x.as_str().strip_prefix(prefix.as_str())?.split_once('/')?;
+            StorePrefix::new(format!("{}{name}/", prefix.as_str())).ok()
+        });
+        let mut prefixes = found.prefixes().clone();
+        prefixes.extend(held);
+        prefixes.sort();
+        prefixes.dedup();
+        Ok(StoreKeysPrefixes::new(found.keys().clone(), prefixes))
     }
 
     fn size_prefix(&self, prefix: &StorePrefix) -> Result<u64, StorageError> {

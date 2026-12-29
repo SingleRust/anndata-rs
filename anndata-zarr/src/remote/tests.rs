@@ -1,3 +1,5 @@
+mod stops;
+
 use super::*;
 use crate::{Zarr, ZarrStore};
 use anndata::{AnnData, AnnDataOp, ArrayData, ArrayElemOp, backend::AttributeOp};
@@ -23,6 +25,11 @@ struct Objects {
     is_slow: AtomicBool,
     /// Answers arrive after this many milliseconds.
     delay: AtomicU64,
+    /// Changes so far, and from which one on they fail. 0: never.
+    changes: AtomicUsize,
+    fail_from: AtomicUsize,
+    /// Only that one fails.
+    fails_once: AtomicBool,
 }
 
 impl Objects {
@@ -30,6 +37,18 @@ impl Objects {
         let mut log = self.log.lock().unwrap();
         log.push(format!("{kind} {path:?} {range:?}"));
         log.len()
+    }
+
+    fn change(&self) -> object_store::Result<()> {
+        let i = self.changes.fetch_add(1, Relaxed) + 1;
+        let from = self.fail_from.load(Relaxed);
+        if from > 0 && (i == from || (i > from && !self.fails_once.load(Relaxed))) {
+            return Err(Error::Generic {
+                store: "test",
+                source: "stopped".into(),
+            });
+        }
+        Ok(())
     }
 
     /// Requests since the last call.
@@ -58,6 +77,7 @@ impl ObjectStore for Objects {
         data: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
+        self.change()?;
         self.data.put_opts(path, data, options).await
     }
 
@@ -96,7 +116,19 @@ impl ObjectStore for Objects {
         &self,
         paths: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        self.data.delete_stream(paths)
+        // One at a time, as if the program stops in between
+        let results = futures::executor::block_on(paths.collect::<Vec<_>>());
+        let delete = |path: object_store::Result<Path>| {
+            self.change()?;
+            let path = path?;
+            let one = futures::stream::iter([Ok(path.clone())]).boxed();
+            for x in futures::executor::block_on(self.data.delete_stream(one).collect::<Vec<_>>()) {
+                x?;
+            }
+            Ok(path)
+        };
+        let results: Vec<_> = results.into_iter().map(delete).collect();
+        futures::stream::iter(results).boxed()
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
@@ -121,6 +153,7 @@ impl ObjectStore for Objects {
         to: &Path,
         options: CopyOptions,
     ) -> object_store::Result<()> {
+        self.change()?;
         self.data.copy_opts(from, to, options).await
     }
 }
@@ -177,7 +210,7 @@ pub(crate) fn set(store: &ZarrStore, key: &str, value: &Value) {
         .unwrap();
 }
 
-pub(crate) const LAYOUTS: [&str; 10] = [
+pub(crate) const LAYOUTS: [&str; 11] = [
     "shards",
     "shards_raw",
     "index_first",
@@ -185,13 +218,14 @@ pub(crate) const LAYOUTS: [&str; 10] = [
     "chunks_raw",
     "v2",
     "v2_raw",
+    "v2_blosc",
     "outer_codec",
     "transposed_in_shards",
     "transposed_shards",
 ];
 
 /// Write an array the way `layout` says, `shard` is a multiple of `chunk`.
-fn create(
+pub(crate) fn create(
     store: &ZarrStore,
     name: &str,
     layout: &str,
@@ -200,10 +234,13 @@ fn create(
     shard: &[usize],
 ) {
     if layout.starts_with("v2") {
-        let codec = if layout == "v2" {
-            r#"{"id": "zstd", "level": 3}"#
-        } else {
-            "null"
+        let codec = match layout {
+            "v2" => r#"{"id": "zstd", "level": 3}"#,
+            // As in Python
+            "v2_blosc" => {
+                r#"{"id": "blosc", "cname": "lz4", "clevel": 5, "shuffle": 1, "blocksize": 0}"#
+            }
+            _ => "null",
         };
         let shape = array.shape();
         let text = format!(
@@ -674,7 +711,7 @@ fn test_picked_rows() {
             |x: &&String| x.contains("x/data/") && !x.contains("/.z") && !x.contains("zarr.json");
         let n = objects.take().iter().filter(is_chunk).count();
         let n_objects = match layout {
-            "chunks" | "chunks_raw" | "v2" | "v2_raw" => data.len().div_ceil(25),
+            "chunks" | "chunks_raw" | "v2" | "v2_raw" | "v2_blosc" => data.len().div_ceil(25),
             _ => data.len().div_ceil(300),
         };
         assert!(

@@ -6,30 +6,61 @@ pub(crate) use instance::*;
 use pyo3_polars::PyDataFrame;
 pub use slice::{to_select_elem, to_select_info};
 
-use anndata::data::{ArrayData, Data, DynScalar, Mapping};
-use pyo3::{prelude::*, types::PyDict};
+use anndata::data::{ArrayData, Data, DataFrameIndex, DynScalar, Mapping};
+use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 use std::{collections::HashMap, ops::Deref};
 
-pub struct PyArrayData(ArrayData);
+pub struct PyArrayData {
+    data: ArrayData,
+    /// Of the rows, if it was a pandas data frame that has some.
+    names: Option<Vec<String>>,
+}
+
+impl PyArrayData {
+    /// Data frames in `obsm` and `varm` have the names of `obs` and `var`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the data has other names, or another order.
+    pub(crate) fn check_names(&self, key: &str, expected: &DataFrameIndex) -> PyResult<()> {
+        let is_same =
+            |names: &Vec<String>| expected.is_empty() || expected.clone().into_vec() == *names;
+        if self.names.as_ref().is_none_or(is_same) {
+            return Ok(());
+        }
+        Err(PyValueError::new_err(format!(
+            "the index of the data frame '{key}' does not match the names of the rows"
+        )))
+    }
+}
 
 impl Deref for PyArrayData {
     type Target = ArrayData;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.data
     }
 }
 
 impl From<ArrayData> for PyArrayData {
-    fn from(value: ArrayData) -> Self {
-        PyArrayData(value)
+    fn from(data: ArrayData) -> Self {
+        PyArrayData { data, names: None }
     }
 }
 
 impl From<PyArrayData> for ArrayData {
     fn from(val: PyArrayData) -> Self {
-        val.0
+        val.data
     }
+}
+
+/// The index of a pandas data frame, if it has texts. Others are numbers of rows.
+pub(crate) fn row_names(table: &Bound<'_, PyAny>) -> PyResult<Option<Vec<String>>> {
+    let index = table.getattr("index")?;
+    if index.getattr("inferred_type")?.extract::<String>()? != "string" {
+        return Ok(None);
+    }
+    index.call_method0("tolist")?.extract().map(Some)
 }
 
 impl FromPyObject<'_, '_> for PyArrayData {
@@ -47,11 +78,13 @@ impl FromPyObject<'_, '_> for PyArrayData {
         } else if isinstance_of_csc(&ob)? {
             Ok(ArrayData::from(array::to_sparse(&ob, false)?).into())
         } else if isinstance_of_pandas(&ob)? {
+            let names = row_names(&ob)?;
             let ob = ob
                 .py()
                 .import("polars")?
                 .call_method1("from_pandas", (ob,))?;
-            Ok(ArrayData::from(ob.extract::<PyDataFrame>()?.0).into())
+            let data = ob.extract::<PyDataFrame>()?.0.into();
+            Ok(PyArrayData { data, names })
         } else if isinstance_of_polars(&ob)? {
             Ok(ArrayData::from(ob.extract::<PyDataFrame>()?.0).into())
         } else {
@@ -69,7 +102,7 @@ impl<'py> IntoPyObject<'py> for PyArrayData {
     type Error = PyErr;
 
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
-        match self.0 {
+        match self.data {
             ArrayData::CscMatrix(m) | ArrayData::CsrMatrix(m) => array::sparse_to_py(m, py),
             ArrayData::Array(arr) => Ok(array::arr_to_py(arr, py)),
             ArrayData::CsrNonCanonical(csr) => array::csr_noncanonical_to_py(csr, py),
@@ -103,7 +136,7 @@ impl FromPyObject<'_, '_> for PyData {
             PyData(Data::Mapping(m))
         } else {
             let arr: PyArrayData = ob.extract()?;
-            PyData(Data::ArrayData(arr.0))
+            PyData(Data::ArrayData(arr.data))
         };
         Ok(data)
     }
@@ -142,7 +175,7 @@ impl<'py> IntoPyObject<'py> for PyData {
 
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
         match self.0 {
-            Data::ArrayData(arr) => PyArrayData(arr).into_pyobject(py),
+            Data::ArrayData(arr) => PyArrayData::from(arr).into_pyobject(py),
             Data::Mapping(m) => mapping_to_python(m, py),
             Data::Scalar(s) => scalar_to_py(s, py),
         }

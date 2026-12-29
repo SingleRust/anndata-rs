@@ -3,6 +3,8 @@ mod compress;
 mod direct;
 mod draft;
 #[cfg(unix)]
+mod driver;
+#[cfg(unix)]
 mod journal;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod state;
@@ -16,7 +18,7 @@ use anndata::{
     },
 };
 
-use anyhow::{Ok, Result, bail};
+use anyhow::{Context, Ok, Result, bail, ensure};
 use bytemuck::Pod;
 use hdf5::types::IntSize::{U1, U2, U4, U8};
 use hdf5::{
@@ -25,6 +27,7 @@ use hdf5::{
     datatype::Datatype,
     types::{FloatSize, TypeDescriptor, VarLenUnicode},
 };
+use itertools::Itertools;
 use ndarray::{Array, ArrayD, ArrayView, Axis, CowArray, Dimension, IxDyn, SliceInfo};
 use std::collections::HashMap;
 use std::ops::{Deref, Range};
@@ -151,11 +154,11 @@ impl Backend for H5 {
     fn new<P: AsRef<Path>>(path: P) -> Result<Self::Store> {
         let path = path.as_ref();
         #[cfg(unix)]
-        let file = journal::open(path, &journal::Mode::Create)?;
+        let file = driver::open(path, &driver::Mode::Create)?;
         #[cfg(not(unix))]
         let file = File::create(path)?;
         // Complete while it is empty too
-        file.flush()?;
+        flush(&file)?;
         Ok(H5File::new(file))
     }
 
@@ -163,7 +166,7 @@ impl Backend for H5 {
     fn open<P: AsRef<Path>>(path: P) -> Result<Self::Store> {
         let path = path.as_ref();
         #[cfg(unix)]
-        let file = journal::open(path, &journal::Mode::Read)?;
+        let file = driver::open(path, &driver::Mode::Read)?;
         #[cfg(not(unix))]
         let file = File::open(path)?;
         open(path, file)
@@ -173,7 +176,7 @@ impl Backend for H5 {
     fn open_rw<P: AsRef<Path>>(path: P) -> Result<Self::Store> {
         let path = path.as_ref();
         #[cfg(unix)]
-        let file = journal::open(path, &journal::Mode::Write)?;
+        let file = driver::open(path, &driver::Mode::Write)?;
         #[cfg(not(unix))]
         let file = File::open_rw(path)?;
         open(path, file)
@@ -195,8 +198,16 @@ fn open(path: &Path, file: File) -> Result<H5File> {
             path.display()
         );
     }
-    draft::finish(&file)?;
+    draft::finish(&file.file, &file.state)?;
     Ok(file)
+}
+
+/// Write what is only in memory.
+fn flush(location: &Location) -> Result<()> {
+    #[cfg(unix)]
+    return driver::flush(location);
+    #[cfg(not(unix))]
+    Ok(location.file()?.flush()?)
 }
 
 impl StoreOp<H5> for H5File {
@@ -205,6 +216,11 @@ impl StoreOp<H5> for H5File {
     }
 
     fn close(self) -> Result<()> {
+        // It can also be finished later
+        let _ = draft::finish_failed(&self.file, &self.state);
+        #[cfg(unix)]
+        return driver::close(self.file);
+        #[cfg(not(unix))]
         Ok(self.file.close()?)
     }
 
@@ -276,7 +292,7 @@ fn new_dataset<T: BackendData>(
         match compression {
             Compression::Gzip(lvl) => builder.deflate(lvl),
             Compression::Zst(lvl) => match dtype {
-                ScalarType::String => builder.deflate(3),
+                ScalarType::String => builder.shuffle().deflate(1),
                 _ => builder.blosc_zstd(lvl, hdf5::filters::BloscShuffle::Byte),
             },
         }
@@ -307,10 +323,11 @@ fn open_dataset(group: &Group, state: &FileState, name: &str) -> Result<H5Datase
 }
 
 fn delete(group: &Group, state: &FileState, name: &str) -> Result<()> {
+    draft::finish_failed(group, state)?;
     text::finish(group, state)?;
     state.delete(|| group.unlink(name))?;
     // Before the space is used again
-    Ok(group.file()?.flush()?)
+    flush(group)
 }
 
 fn exists(group: &Group, name: &str) -> Result<bool> {
@@ -498,6 +515,15 @@ where
     S: AsRef<SelectInfoElem>,
 {
     let bounds = SelectInfoBounds::new(&selection, &container.shape())?;
+    ensure!(
+        bounds
+            .iter()
+            .map(SelectInfoElemBounds::len)
+            .eq(arr.shape().iter().copied()),
+        "cannot write an array of shape {:?} to {} selected elements",
+        arr.shape(),
+        bounds.iter().map(SelectInfoElemBounds::len).join(" x ")
+    );
     let Some(parts) = split_rows::<T>(container, &bounds) else {
         return write_part(container, &arr.view(), selection, &bounds, more);
     };
@@ -621,7 +647,8 @@ impl DatasetOp<H5> for H5Dataset {
         if let Some(dtype) = self.state.dtype() {
             return Ok(*self.dtype.get_or_init(|| dtype));
         }
-        let ty = match self.dataset.dtype()?.to_descriptor()? {
+        let dtype = self.dataset.dtype()?.to_descriptor();
+        let ty = match dtype.map_err(|x| Unsupported(x.to_string()))? {
             TypeDescriptor::Unsigned(U1) => ScalarType::U8,
             TypeDescriptor::Unsigned(U2) => ScalarType::U16,
             TypeDescriptor::Unsigned(U4) => ScalarType::U32,
@@ -634,7 +661,7 @@ impl DatasetOp<H5> for H5Dataset {
             TypeDescriptor::Float(FloatSize::U8) => ScalarType::F64,
             TypeDescriptor::Boolean => ScalarType::Bool,
             TypeDescriptor::VarLenAscii | TypeDescriptor::VarLenUnicode => ScalarType::String,
-            ty => bail!("Unsupported type: {ty:?}"),
+            ty => bail!(Unsupported(format!("unsupported data type: {ty:?}"))),
         };
         if let Some(deletions) = self.deletions {
             self.state.set_dtype(deletions, ty);
@@ -659,7 +686,7 @@ impl DatasetOp<H5> for H5Dataset {
         self.dataset.resize(shape.as_ref())?;
         if is_cut {
             // Before the space is used again
-            self.dataset.file()?.flush()?;
+            flush(&self.dataset)?;
         }
         Ok(())
     }
@@ -708,6 +735,7 @@ impl DatasetOp<H5> for H5Dataset {
         // index and pick in memory, and read negative steps forwards and invert the axis.
         let shape = self.shape();
         let bounds = SelectInfoBounds::new(&selection, &shape)?;
+        check_memory::<T>(&bounds.out_shape())?;
         if T::DTYPE == ScalarType::String {
             text::finish(&self.dataset, self.state.file())?;
         }
@@ -795,12 +823,12 @@ impl DatasetOp<H5> for H5Dataset {
             ScalarType::F32 => read_slice_typed!(f32).into(),
             ScalarType::F64 => read_slice_typed!(f64).into(),
             ScalarType::Bool => {
-                let arr = self.dataset.read_slice::<bool, _, D>(select)?;
-                arr.into_dyn().into()
+                let arr = self.dataset.read_slice::<RawBool, _, D>(select)?;
+                arr.into_dyn().mapv(bool::from).into()
             }
             ScalarType::String => {
                 let arr = self.dataset.read_slice::<VarLenUnicode, _, D>(select)?;
-                arr.into_dyn().map(ToString::to_string).into()
+                to_strings(&arr.into_dyn())?.into()
             }
         };
         T::from_dyn_arr(arr)?
@@ -1087,6 +1115,35 @@ fn write_json_attr(loc: &Location, name: &str, value: &Value) -> Result<()> {
     }
 }
 
+/// As it is in the file: other programs can write any number.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct RawBool(u8);
+
+// SAFETY: HDF5 stores `bool` as one byte.
+unsafe impl H5Type for RawBool {
+    fn type_descriptor() -> TypeDescriptor {
+        TypeDescriptor::Boolean
+    }
+}
+
+impl From<RawBool> for bool {
+    fn from(x: RawBool) -> Self {
+        x.0 != 0
+    }
+}
+
+/// `VarLenUnicode` is not checked.
+fn to_string(x: &VarLenUnicode) -> Result<String> {
+    let text = std::str::from_utf8(x.as_bytes()).context("the file has text that is not UTF-8")?;
+    Ok(text.to_owned())
+}
+
+fn to_strings<D: Dimension>(x: &Array<VarLenUnicode, D>) -> Result<Array<String, D>> {
+    let data: Vec<_> = x.iter().map(to_string).try_collect()?;
+    Ok(Array::from_shape_vec(x.raw_dim(), data)?)
+}
+
 fn to_varlen_unicode<D: Dimension>(x: &ArrayView<String, D>) -> Result<Array<VarLenUnicode, D>> {
     let data: Vec<VarLenUnicode> = x.iter().map(|s| s.parse()).collect::<Result<_, _>>()?;
     Ok(Array::from_shape_vec(x.raw_dim(), data)?)
@@ -1096,9 +1153,9 @@ fn read_scalar_attr(loc: &Location, name: &str) -> Result<Value> {
     let attr = loc.attr(name)?;
     let result = match attr.dtype()?.to_descriptor()? {
         TypeDescriptor::VarLenUnicode | TypeDescriptor::VarLenAscii => {
-            attr.read_scalar::<VarLenUnicode>()?.to_string().into()
+            to_string(&attr.read_scalar::<VarLenUnicode>()?)?.into()
         }
-        TypeDescriptor::Boolean => attr.read_scalar::<bool>()?.into(),
+        TypeDescriptor::Boolean => bool::from(attr.read_scalar::<RawBool>()?).into(),
         TypeDescriptor::Unsigned(_) => attr.read_scalar::<u64>()?.into(),
         TypeDescriptor::Integer(_) => attr.read_scalar::<i64>()?.into(),
         TypeDescriptor::Float(_) => attr.read_scalar::<f64>()?.into(),
@@ -1112,9 +1169,11 @@ fn read_array_attr(loc: &Location, name: &str) -> Result<Value> {
     let result = match attr.dtype()?.to_descriptor()? {
         TypeDescriptor::VarLenUnicode | TypeDescriptor::VarLenAscii => {
             let arr = attr.read::<VarLenUnicode, IxDyn>()?;
-            ndarray_to_json(&arr.map(ToString::to_string))
+            ndarray_to_json(&to_strings(&arr)?)
         }
-        TypeDescriptor::Boolean => ndarray_to_json(&attr.read::<bool, IxDyn>()?),
+        TypeDescriptor::Boolean => {
+            ndarray_to_json(&attr.read::<RawBool, IxDyn>()?.mapv(bool::from))
+        }
         TypeDescriptor::Unsigned(_) => ndarray_to_json(&attr.read::<u64, IxDyn>()?),
         TypeDescriptor::Integer(_) => ndarray_to_json(&attr.read::<i64, IxDyn>()?),
         TypeDescriptor::Float(_) => ndarray_to_json(&attr.read::<f64, IxDyn>()?),

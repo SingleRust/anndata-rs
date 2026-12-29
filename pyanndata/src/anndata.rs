@@ -23,20 +23,37 @@ pub use backed::AnnData;
 pub use dataset::AnnDataSet;
 pub use memory::PyAnnData;
 
-use crate::data::to_select_elem;
+use crate::data::{PyArrayData, isinstance_of_pandas, row_names, to_select_elem};
 use anndata;
 use anndata::concat::JoinType;
+use anndata::container::{Inner, Slot};
 use anndata::data::{DataFrameIndex, SelectInfoElem, utils::check_output};
-use anndata::{AnnDataOp, ArrayData, ArrayElemOp, AxisArraysOp, Backend, Data, ElemCollectionOp};
+use anndata::{AnnDataOp, Backend};
 use anndata_hdf5::H5;
 use anndata_zarr::{Zarr, is_remote};
 use anyhow::{Result, bail};
-use pyo3::exceptions::PyKeyError;
+use polars::prelude::{DataFrame, DataType};
+use pyo3::exceptions::{PyFileNotFoundError, PyKeyError};
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
+use pyo3_polars::PyDataFrame;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
 };
+
+/// Lock an object. The thread that has it can need the GIL to go on, so this waits without it.
+pub(crate) fn lock<T: Send>(slot: &Slot<T>) -> Result<Inner<'_, T>> {
+    wait_for(slot);
+    slot.inner()
+}
+
+/// Until no other thread uses the object. With the GIL, none can start before this one does.
+pub(crate) fn wait_for<T: Send>(slot: &Slot<T>) {
+    while slot.is_locked() {
+        Python::attach(|py| py.detach(|| drop(slot.lock())));
+    }
+}
 
 /// The backend for a file, by its name if not given.
 pub(crate) fn get_backend<'a>(filename: &Path, backend: Option<&'a str>) -> &'a str {
@@ -54,6 +71,10 @@ pub(crate) fn get_backend<'a>(filename: &Path, backend: Option<&'a str>) -> &'a 
 
 /// Open a file in the given mode.
 pub(crate) fn open_store<B: Backend>(filename: &Path, mode: &str) -> Result<B::Store> {
+    if !is_remote(filename) && !filename.exists() {
+        let message = format!("no such file: {}", filename.display());
+        return Err(PyFileNotFoundError::new_err(message).into());
+    }
     match mode {
         "r" => B::open(filename),
         "r+" => B::open_rw(filename),
@@ -99,49 +120,53 @@ pub(crate) fn select_by_names(
         .map(Into::into)
 }
 
-/// Copy all items of an element collection.
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "single-use views, can’t be `Copy` because of `Bound`"
-)]
-pub(crate) fn copy_uns(src: impl ElemCollectionOp, dst: impl ElemCollectionOp) -> Result<()> {
-    for item in src.iter_item::<Data>()? {
-        let (key, data) = item?;
-        dst.add(&key, data)?;
-    }
-    Ok(())
+/// A table from Python, and the names of its rows if it has some.
+pub(crate) fn extract_table(ob: Bound<'_, PyAny>) -> PyResult<(DataFrame, Option<DataFrameIndex>)> {
+    let polars = ob.py().import("polars")?;
+    let mut names = None;
+    let table = if isinstance_of_pandas(&ob)? {
+        names = row_names(&ob)?.map(Into::into);
+        polars.call_method1("from_pandas", (ob,))?
+    } else if ob.is_instance_of::<PyDict>() {
+        polars.call_method1("from_dict", (ob,))?
+    } else {
+        ob
+    };
+    Ok((table.extract::<PyDataFrame>()?.0, names))
 }
 
-/// Copy all arrays, selecting `select[i]` (if given) along axis `i`.
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "single-use views, can’t be `Copy` because of `Bound`"
-)]
-pub(crate) fn copy_axis_arrays(
-    src: impl AxisArraysOp,
-    dst: impl AxisArraysOp,
-    select: [Option<&SelectInfoElem>; 2],
-) -> Result<()> {
-    for (key, elem) in src.elems()? {
-        let data = if select.iter().all(Option::is_none) {
-            elem.read::<ArrayData>()?
-        } else {
-            let Some(shape) = elem.shape() else {
-                continue;
-            };
-            let mut full = vec![SelectInfoElem::full(); shape.ndim()];
-            for (axis, s) in full.iter_mut().zip(select) {
-                if let Some(s) = s {
-                    *axis = s.clone();
-                }
-            }
-            elem.slice::<ArrayData, _>(full)?
-        };
-        if let Some(data) = data {
-            dst.add(&key, data)?;
-        }
+/// Whether the data frames in `arrays` have these names, or none.
+pub(crate) fn check_names(
+    arrays: &HashMap<String, PyArrayData>,
+    names: &DataFrameIndex,
+) -> PyResult<()> {
+    arrays
+        .iter()
+        .try_for_each(|(key, x)| x.check_names(key, names))
+}
+
+/// Which file each row is for: the name of a column in `obs`, or a text for each row.
+pub(crate) enum SplitKey {
+    Column(String),
+    Rows(Vec<Option<String>>),
+}
+
+impl SplitKey {
+    pub(crate) fn extract(key: &Bound<'_, PyAny>) -> PyResult<Self> {
+        key.extract()
+            .map(Self::Column)
+            .or_else(|_| key.extract().map(Self::Rows))
     }
-    Ok(())
+
+    pub(crate) fn rows(self, adata: &impl AnnDataOp) -> Result<Vec<Option<String>>> {
+        let name = match self {
+            Self::Rows(rows) => return Ok(rows),
+            Self::Column(name) => name,
+        };
+        let obs = adata.read_obs()?;
+        let texts = obs.column(&name)?.cast(&DataType::String)?;
+        Ok(texts.str()?.iter().map(|x| x.map(str::to_owned)).collect())
+    }
 }
 
 /// Python's reader is for local stores, and needs `zarr` 3 for format 3.
@@ -205,6 +230,8 @@ pub fn read<'py>(
 /// in a streaming fashion. This is memory efficient and allows merging large datasets
 /// that do not fit into memory.
 ///
+/// Values of variables that an object doesn't have are 0, also in dense arrays.
+///
 /// Parameters
 /// ----------
 ///
@@ -213,9 +240,9 @@ pub fn read<'py>(
 /// join: Literal['inner', 'outer']
 ///     How to handle observations and variables that are not shared between all `AnnData` objects.
 /// label: str | None
-///     Column in axis annotation (i.e. .obs or .var) to place batch information in. If it’s None, no column is added.
-/// keys
-///     Names for each object being added. These values are used for column values for label.
+///     Column of `.obs` for the keys.
+/// keys: list[str] | None
+///     A name for each object. If `None` and there is a label, these are numbers from 0.
 /// file: Path | None
 ///     If provided, the concatenated `AnnData` will be saved to this file.
 /// backend: Literal['hdf5', 'zarr'] | None
@@ -291,17 +318,20 @@ fn concat_into(
         .map(|x| x.extract::<AnnData>(py).map_err(PyErr::from))
         .collect::<PyResult<Vec<_>>>()?;
     with_backend!(first.backend().as_str(), B => {
-        // The same object can be there twice, but is locked while borrowed
-        let mut borrowed = Vec::new();
-        let mut places = Vec::new();
-        for (i, adata) in adatas.iter().enumerate() {
-            let place = (0..i).find(|x| adatas[*x].is_same::<B>(adata));
-            places.push(place.map_or(borrowed.len(), |x| places[x]));
-            if place.is_none() {
-                borrowed.push(adata.inner_ref::<B>()?);
-            }
+        // The same object can be there twice, but is locked while borrowed.
+        // Always in the same order, so two threads can't wait for each other.
+        let mut borrowed = BTreeMap::new();
+        for adata in &adatas {
+            borrowed.insert(adata.address::<B>()?, adata);
         }
-        let adatas: Vec<_> = places.iter().map(|x| &*borrowed[*x]).collect();
+        let borrowed: BTreeMap<_, _> = borrowed
+            .into_iter()
+            .map(|(address, x)| Ok((address, x.inner_ref::<B>()?)))
+            .collect::<Result<_>>()?;
+        let adatas: Vec<_> = adatas
+            .iter()
+            .map(|x| Ok(&*borrowed[&x.address::<B>()?]))
+            .collect::<Result<_>>()?;
         anndata::concat::concat(&adatas, join, label, keys, out)
     })
 }

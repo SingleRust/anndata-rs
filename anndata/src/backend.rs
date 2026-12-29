@@ -1,5 +1,6 @@
 mod datatype;
 mod draft;
+mod lock;
 mod memory;
 mod pool;
 use crate::data::{
@@ -7,10 +8,13 @@ use crate::data::{
 };
 pub use datatype::{BackendData, DataType, ScalarType};
 pub use draft::{
-    Draft, DraftOp, Replacement, is_abandoned, is_draft_name, list_drafts, new_draft_name,
-    remove_abandoned, rename_if_exists, sibling,
+    Draft, DraftOp, Replacement, exchange, find_old, is_abandoned, is_draft_name,
+    is_from_this_process, list_drafts, new_draft_name, remove_abandoned, rename_if_exists, sibling,
 };
-pub(crate) use draft::{add, write_file};
+pub(crate) use draft::{Hidden, add, write_file};
+pub use lock::FileLock;
+#[cfg(unix)]
+pub use lock::flock;
 pub use memory::{MIN_HUGE_PAGES_BYTES, advise_huge_pages};
 pub(crate) use pool::run_on_elements;
 pub use pool::{PerProcess, run_isolated};
@@ -46,6 +50,15 @@ impl std::fmt::Display for IoError {
     }
 }
 
+impl IoError {
+    fn into_inner(self) -> anyhow::Error {
+        match self {
+            Self::Other(e) => e,
+            e @ Self::NotFound(_) => e.into(),
+        }
+    }
+}
+
 impl std::error::Error for IoError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -61,6 +74,18 @@ impl From<anyhow::Error> for IoError {
     }
 }
 
+/// An element of a kind that this library cannot read. Others in the file are not affected.
+#[derive(Debug)]
+pub struct Unsupported(pub String);
+
+impl std::fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unsupported {}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Compression {
     Gzip(u8),
@@ -70,6 +95,7 @@ pub enum Compression {
 #[derive(Debug, Clone)]
 pub struct WriteConfig {
     pub compression: Option<Compression>,
+    /// For arrays with as many dimensions.
     pub block_size: Option<Shape>,
 }
 
@@ -85,7 +111,8 @@ impl Default for WriteConfig {
 impl WriteConfig {
     /// Fill in the block size and drop compression for tiny arrays, given the dataset's shape.
     pub(crate) fn for_shape(self, shape: &[usize]) -> Self {
-        let block_size = self.block_size.unwrap_or_else(|| {
+        let block_size = self.block_size.filter(|x| x.ndim() == shape.len());
+        let block_size = block_size.unwrap_or_else(|| {
             if shape.len() == 1 {
                 shape[0].min(16384).into()
             } else {
@@ -142,6 +169,8 @@ pub fn get_default_write_config() -> WriteConfig {
 pub trait Backend: 'static {
     /// The name of the backend.
     const NAME: &'static str;
+    /// From this many items, two arrays are read by two threads.
+    const MIN_PARALLEL_READ: usize = 1 << 17;
 
     /// Data store
     type Store: StoreOp<Self> + GroupOp<Self> + Clone + Send + Sync;
@@ -184,6 +213,34 @@ pub trait Backend: 'static {
     fn check_replaceable(_path: &Path) -> Result<()> {
         Ok(())
     }
+
+    /// Whether `path` is a file or folder of this computer.
+    #[must_use]
+    fn is_local(_path: &Path) -> bool {
+        true
+    }
+
+    /// Called before an element is written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this cannot be the name of an element.
+    fn check_name(name: &str) -> Result<()> {
+        ensure!(
+            !name.is_empty() && name != "." && !name.contains(['/', '\0']),
+            "{name:?} cannot be the name of an element"
+        );
+        Ok(())
+    }
+
+    /// `/` is allowed: older versions of Python's `anndata` write such columns to groups.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this cannot be the name of a column.
+    fn check_column_name(name: &str) -> Result<()> {
+        name.split('/').try_for_each(Self::check_name)
+    }
 }
 
 pub trait StoreOp<B: Backend + ?Sized> {
@@ -221,6 +278,25 @@ pub trait StoreOp<B: Backend + ?Sized> {
     /// Whether drafts take no extra time, so that new data uses them too.
     fn commits_by_renaming(&self) -> bool {
         false
+    }
+
+    /// Readers don't see what is written at `path` until [`Self::show`]. For stores without
+    /// other ways to add an element at once.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the backend fails to hide what is there.
+    fn hide(&self, _path: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// End [`Self::hide`]. If the data is not `complete`, it is deleted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the backend fails to write.
+    fn show(&self, _path: &str, _is_complete: bool) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -714,6 +790,7 @@ impl<B: Backend> DataContainer<B> {
                 Err(IoError::NotFound(_)) if matches!(e1, IoError::NotFound(_)) => {
                     Err(IoError::NotFound(name.to_owned()))
                 }
+                Err(_) if matches!(&e1, IoError::Other(e) if e.is::<Unsupported>()) => Err(e1),
                 Err(e2) => Err(IoError::Other(anyhow::Error::from(e2).context(e1).context(
                     format!("Error opening group or dataset named '{name}' in group"),
                 ))),
@@ -803,7 +880,7 @@ impl<B: Backend> DataContainer<B> {
             "nullable-integer" | "nullable-boolean" | "nullable-string-array" => {
                 DataType::NullableArray
             }
-            ty => bail!("the anndata file contains an unsupported encoding type: '{ty}'"),
+            ty => bail!(Unsupported(format!("unsupported encoding type: '{ty}'"))),
         };
         Ok(ty)
     }
@@ -833,7 +910,26 @@ impl<B: Backend> DataContainer<B> {
     }
 }
 
-/// Open every child of `group` in parallel and convert it with `f`.
+/// Call before memory is needed for an array of a file: damaged ones can have any shape. The
+/// program would be stopped then.
+///
+/// # Errors
+///
+/// Returns an error if there is not enough memory for the array.
+pub fn check_memory<T>(shape: &Shape) -> Result<()> {
+    const SMALL: usize = 1 << 30;
+    let sizes = shape.as_ref().iter().chain([&size_of::<T>()]);
+    let bytes = sizes.copied().try_fold(1, usize::checked_mul);
+    let is_possible = |n| n <= SMALL || Vec::<u8>::new().try_reserve_exact(n).is_ok();
+    ensure!(
+        bytes.is_some_and(is_possible),
+        "there is not enough memory for an array of the shape {shape:?}"
+    );
+    Ok(())
+}
+
+/// Open every child of `group` in parallel and convert it with `f`. Those that cannot be read
+/// are left out, with a warning.
 ///
 /// # Errors
 ///
@@ -844,24 +940,40 @@ pub fn read_containers<B: Backend, T: Send>(
 ) -> Result<HashMap<String, T>> {
     use rayon::prelude::*;
     let names = group.list()?;
-    run_isolated(|| {
-        names
-            .into_par_iter()
-            .filter_map(|k| match DataContainer::open(group, &k) {
-                // Without metadata this is not an element, for example after a failed write
-                Err(IoError::NotFound(_)) => {
-                    warn!("ignoring {}/{k}: no metadata", group.path().display());
-                    None
-                }
-                x => Some(x.map_err(Into::into).and_then(&f).map(|x| (k, x))),
-            })
-            .collect()
-    })
+    let read = |name: String| match DataContainer::open(group, &name) {
+        // For example after a failed write
+        Err(IoError::NotFound(_)) => Ok((name, Err("no metadata".to_owned()))),
+        x => match x.map_err(IoError::into_inner).and_then(&f) {
+            Ok(x) => Ok((name, Ok(x))),
+            Err(e) if e.is::<Unsupported>() => Ok((name, Err(e.to_string()))),
+            Err(e) => {
+                let path = group.path().join(name);
+                Err(e.context(format!("cannot read {}", path.display())))
+            }
+        },
+    };
+    let all = run_isolated(|| names.into_par_iter().map(read).collect::<Result<Vec<_>>>())?;
+    let mut found = HashMap::with_capacity(all.len());
+    for (name, x) in all {
+        match x {
+            Ok(x) => drop(found.insert(name, x)),
+            // Not in the pool: loggers can need a lock of this thread
+            Err(e) => warn!("ignoring {}/{name}: {e}", group.path().display()),
+        }
+    }
+    Ok(found)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::block_ranges;
+    use super::{block_ranges, check_memory};
+
+    #[test]
+    fn test_check_memory() {
+        let check = |x: &[usize]| check_memory::<f64>(&x.into()).is_ok();
+        assert!(check(&[]) && check(&[0, usize::MAX]) && check(&[1000, 1000]));
+        assert!(!check(&[1 << 62]) && !check(&[1 << 59]) && !check(&[1 << 40, 1 << 40]));
+    }
 
     #[test]
     fn test_block_ranges() {

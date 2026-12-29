@@ -1,3 +1,4 @@
+mod decode;
 mod draft;
 mod local;
 mod pick;
@@ -84,6 +85,8 @@ pub struct ZarrDataset {
 
 impl Backend for Zarr {
     const NAME: &'static str = "zarr";
+    /// Whole chunks are decoded for a few items.
+    const MIN_PARALLEL_READ: usize = 1 << 14;
 
     type Store = ZarrStore;
 
@@ -107,8 +110,8 @@ impl Backend for Zarr {
         }
 
         let store = ZarrStore::open(path)?;
-        if remote {
-            clear_remote(&store)?;
+        if let Some(remote) = &store.remote {
+            clear_remote(&store, remote)?;
         }
         zarrs::group::GroupBuilder::new()
             .build(store.inner.clone(), "/")?
@@ -130,6 +133,26 @@ impl Backend for Zarr {
         ZarrStore::open_existing(path, true)
     }
 
+    fn is_local(path: &Path) -> bool {
+        !is_remote(path)
+    }
+
+    /// Also not what is part of the format.
+    fn check_name(name: &str) -> Result<()> {
+        let is_metadata = METADATA.contains(&name) || name == ".zmetadata";
+        let is_path = name.contains(['/', '\\', '\0']);
+        let is_empty = name.trim_matches('.').is_empty();
+        if is_empty || is_metadata || is_path || name.starts_with("__") {
+            let text = format!("{name:?} cannot be the name of an element in a zarr store");
+            bail!(Unsupported(text));
+        }
+        Ok(())
+    }
+
+    fn check_column_name(name: &str) -> Result<()> {
+        name.split(['/', '\\']).try_for_each(Self::check_name)
+    }
+
     fn check_replaceable(path: &Path) -> Result<()> {
         ensure!(
             path.is_file() || is_store(path) || std::fs::read_dir(path)?.next().is_none(),
@@ -140,10 +163,17 @@ impl Backend for Zarr {
     }
 }
 
+/// Without these there is no element.
+const METADATA: [&str; 4] = ["zarr.json", ".zarray", ".zgroup", ".zattrs"];
+
+fn is_metadata(key: &StoreKey) -> bool {
+    METADATA.contains(&key.as_str().rsplit('/').next().unwrap_or_default())
+}
+
 /// Whether a local folder is a zarr store.
 fn is_store(path: &Path) -> bool {
-    let names = ["zarr.json", ".zgroup", ".zarray", ".zattrs", ".zmetadata"];
-    names.iter().any(|x| path.join(x).is_file())
+    let mut names = METADATA.iter().chain([&".zmetadata"]);
+    names.any(|x| path.join(x).is_file())
 }
 
 /// Forked processes have no threads, so they get a new one.
@@ -188,20 +218,42 @@ fn to_url(path: &Path) -> Result<String> {
 }
 
 /// `AWS_*` and `AZURE_*` variables: credentials, region, endpoint.
-fn remote_options() -> impl Iterator<Item = (String, String)> {
-    std::env::vars_os()
+fn remote_options(url: &Url) -> impl Iterator<Item = (String, String)> {
+    let is_http = url.scheme() == "http";
+    // The default is 30 s for a whole request, too short for shards on slow connections
+    let own = [("timeout", "300 s"), ("allow_http", "true")];
+    let own = own.map(|(k, v)| (k.to_owned(), v.to_owned()));
+    let own = own.into_iter().take(if is_http { 2 } else { 1 });
+    let variables = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .filter(|(k, _)| k.starts_with("AWS_") || k.starts_with("AZURE_"))
+        .filter(|(k, _)| k.starts_with("AWS_") || k.starts_with("AZURE_"));
+    own.chain(variables)
 }
 
 /// Delete an old store, but no other objects: the path can be a whole bucket.
-fn clear_remote(store: &ZarrStore) -> Result<()> {
-    for name in store.list()? {
-        if store.exists(&name)? {
-            store.delete(&name)?;
+fn clear_remote(store: &ZarrStore, remote: &RemoteStore) -> Result<()> {
+    let children = store.list_dir(&StorePrefix::root())?;
+    let names = children.prefixes().iter();
+    let names = names.map(|x| x.as_str().trim_matches('/').to_owned());
+    let names: Vec<_> = names.collect();
+    remote.load_metadata(&names)?;
+    let mut elements = Vec::new();
+    for name in &names {
+        if draft::is_draft(name) || store.exists(name)? {
+            elements.push(name);
         }
     }
-    for name in [".zgroup", ".zattrs", ".zmetadata"] {
+    ensure!(
+        elements.is_empty() || store.exists("")? || remote.is_unfinished()?,
+        "{} is a folder with other zarr stores, not a zarr store",
+        store.path.display()
+    );
+    store.erase(&StoreKey::new(".zmetadata")?)?;
+    for name in elements {
+        remote.delete(&str_to_prefix(name)?)?;
+    }
+    // Last: if this stops, it can be repeated
+    for name in METADATA {
         store.erase(&StoreKey::new(name)?)?;
     }
     Ok(())
@@ -220,7 +272,7 @@ impl ZarrStore {
         let inner: Arc<dyn ReadableWritableListableStorageTraits> = if is_remote(&path) {
             path = to_url(&path)?.into();
             let url = Url::parse(path.to_str().context("Invalid path")?)?;
-            let (store, prefix) = object_store::parse_url_opts(&url, remote_options())?;
+            let (store, prefix) = object_store::parse_url_opts(&url, remote_options(&url))?;
             let rooted_store: Arc<dyn ObjectStore> =
                 Arc::new(object_store::prefix::PrefixStore::new(store, prefix));
             let scheme = object_store::ObjectStoreScheme::parse(&url)?.0;
@@ -246,13 +298,18 @@ impl ZarrStore {
         let path = path.as_ref();
         let store = Self::open(path)?;
         // Remote: see `check_exists`
-        ensure!(
-            store.remote.is_some() || path.is_dir(),
-            "no zarr store at {}",
-            path.display()
-        );
-        if store.remote.is_none() {
-            draft::finish(path, is_writable)?;
+        if store.remote.is_none() && !path.is_dir() {
+            let old = find_old(path);
+            let old = old.map(|x| format!(". What was there is in {}", x.display()));
+            bail!(
+                "no zarr store at {}{}",
+                path.display(),
+                old.unwrap_or_default()
+            );
+        }
+        match &store.remote {
+            None => draft::finish(path, is_writable)?,
+            Some(remote) => draft::finish_remote(&store, remote, is_writable)?,
         }
         Ok(store)
     }
@@ -287,6 +344,23 @@ impl StoreOp<Zarr> for ZarrStore {
 
     fn commits_by_renaming(&self) -> bool {
         self.remote.is_none()
+    }
+
+    fn hide(&self, path: &str) -> Result<()> {
+        let Some(remote) = &self.remote else {
+            return Ok(());
+        };
+        if !path.is_empty() {
+            draft::finish_failed(self)?;
+            self.check_metadata();
+            self.prepare_change(edit::parent(path))?;
+        }
+        Ok(remote.hide(path)?)
+    }
+
+    fn show(&self, path: &str, is_complete: bool) -> Result<()> {
+        let remote = self.remote.as_ref();
+        remote.map_or(Ok(()), |x| Ok(x.show(path, is_complete)?))
     }
 }
 
@@ -350,9 +424,7 @@ impl GroupOp<Zarr> for ZarrStore {
 
     /// Delete a group or dataset.
     fn delete(&self, name: &str) -> Result<()> {
-        self.prepare_change(edit::parent(name))?;
-        self.inner.erase_prefix(&str_to_prefix(name)?)?;
-        Ok(())
+        draft::delete(self, name.trim_matches('/'))
     }
 
     /// Check if a group or dataset exists.
@@ -366,9 +438,10 @@ impl GroupOp<Zarr> for ZarrStore {
 }
 
 impl ZarrGroup {
-    /// The store path of the child node `name`.
+    /// The store path of the child node `name`. Python also takes `\` as `/`.
     fn child_path(&self, name: &str) -> Result<String> {
-        let path = self.group.path().as_path().join(name);
+        Zarr::check_column_name(name)?;
+        let path = self.group.path().as_path().join(name.replace('\\', "/"));
         Ok(path.to_str().context("non-UTF-8 path")?.to_owned())
     }
 }
@@ -438,10 +511,8 @@ impl GroupOp<Zarr> for ZarrGroup {
 
     /// Delete a group or dataset.
     fn delete(&self, name: &str) -> Result<()> {
-        let path = format!("{}/{}", self.group.path().as_str(), name);
-        self.store.prepare_change(self.group.path().as_str())?;
-        self.store.erase_prefix(&str_to_prefix(&path)?)?;
-        Ok(())
+        let path = self.child_path(name)?;
+        draft::delete(&self.store, path.trim_matches('/'))
     }
 
     /// Check if a group or dataset exists.
@@ -557,7 +628,8 @@ impl DatasetOp<Zarr> for ZarrDataset {
         } else if self.dataset.data_type().is::<StringDataType>() {
             Ok(ScalarType::String)
         } else {
-            bail!("Unsupported type: {:?}", self.dataset.data_type())
+            let dtype = format!("{:?}", self.dataset.data_type());
+            bail!(Unsupported(format!("unsupported data type: {dtype}")))
         }
     }
 
@@ -608,16 +680,10 @@ impl DatasetOp<Zarr> for ZarrDataset {
                         )
                 })
             };
-            if let Some(subset) = to_array_subset(&sel) {
-                // `zarrs` copies the parts of shards more often
-                if zarrs::array::ArrayShardedExt::is_sharded(&dataset.dataset)
-                    && let Some(array) = dataset.read_picked(&sel)?
-                {
-                    return Ok(array.into_dimensionality::<D>()?);
-                }
-                Ok(retrieve(&subset)?.into_dimensionality::<D>()?)
-            } else if let Some(array) = dataset.read_picked(&sel)? {
+            if let Some(array) = dataset.read_picked(&sel)? {
                 Ok(array.into_dimensionality::<D>()?)
+            } else if let Some(subset) = to_array_subset(&sel) {
+                Ok(retrieve(&subset)?.into_dimensionality::<D>()?)
             } else {
                 // Read the entire array and then select the slice.
                 let arr = retrieve(&dataset.dataset.subset_all())?.into_dimensionality::<D>()?;
@@ -625,6 +691,8 @@ impl DatasetOp<Zarr> for ZarrDataset {
             }
         }
 
+        let bounds = SelectInfoBounds::new(&selection, &self.shape())?;
+        check_memory::<T>(&bounds.out_shape())?;
         if let Some(remote) = &self.store.remote
             && let Some(array) = self.read_remote(remote, selection)?
         {
@@ -776,9 +844,15 @@ fn open_array(
     store: Arc<dyn ReadableWritableListableStorageTraits>,
     path: &str,
 ) -> Result<zarrs::array::Array<dyn ReadableWritableListableStorageTraits>, IoError> {
+    use zarrs::array::ArrayCreateError::{MissingMetadata, StorageError as Storage};
+    use zarrs_storage::StorageError;
     zarrs::array::Array::open(store, path).map_err(|e| match e {
-        zarrs::array::ArrayCreateError::MissingMetadata => IoError::NotFound(path.to_owned()),
-        e => IoError::Other(e.into()),
+        MissingMetadata => IoError::NotFound(path.to_owned()),
+        Storage(StorageError::InvalidMetadata(..)) => {
+            IoError::Other(Unsupported(e.to_string()).into())
+        }
+        Storage(_) => IoError::Other(e.into()),
+        e => IoError::Other(Unsupported(e.to_string()).into()),
     })
 }
 
@@ -810,15 +884,19 @@ fn to_array_subset(info: &SelectInfoBounds) -> Option<ArraySubset> {
 
 /// a direct port of <https://github.com/zarr-developers/zarr-python/blob/cdb5846c33fdc217c4ac743a5cdb3e5c54b1868c/src/zarr/core/chunk_grids.py#L831-L865>
 /// for a fixed shard shape
-fn compute_shard_shape(chunk_size: &[u64], element_size: u64, shape: &[u64]) -> Vec<u64> {
-    const TARGET_SHARD_SIZE: u64 = 1_000_000_000;
+fn compute_shard_shape(
+    chunk_size: &[u64],
+    element_size: u64,
+    shape: &[u64],
+    max_bytes: u64,
+) -> Vec<u64> {
     let bytes_per_chunk = chunk_size.iter().product::<u64>() * element_size;
-    if bytes_per_chunk > TARGET_SHARD_SIZE {
+    if bytes_per_chunk > max_bytes {
         return chunk_size.to_vec();
     }
     let num_axes = chunk_size.len().try_into().expect("too many axes");
     let mut chunks_per_shard = 1u64;
-    while (bytes_per_chunk * (chunks_per_shard + 1).pow(num_axes)) <= TARGET_SHARD_SIZE
+    while (bytes_per_chunk * (chunks_per_shard + 1).pow(num_axes)) <= max_bytes
         && chunk_size
             .iter()
             .zip(shape.iter())
@@ -829,7 +907,7 @@ fn compute_shard_shape(chunk_size: &[u64], element_size: u64, shape: &[u64]) -> 
     // Unlike Python: no second shard that is mostly padding, if one more chunk covers the array
     let next = chunks_per_shard + 1;
     if chunk_size.iter().zip(shape).all(|(c, s)| c * next >= *s)
-        && bytes_per_chunk * next.pow(num_axes) <= TARGET_SHARD_SIZE
+        && bytes_per_chunk * next.pow(num_axes) <= max_bytes
         && chunk_size
             .iter()
             .zip(shape)
@@ -839,6 +917,11 @@ fn compute_shard_shape(chunk_size: &[u64], element_size: u64, shape: &[u64]) -> 
     }
     chunk_size.iter().map(|c| c * chunks_per_shard).collect()
 }
+
+/// As in Python.
+const SHARD_BYTES: u64 = 1_000_000_000;
+/// Each shard is one request.
+const REMOTE_SHARD_BYTES: u64 = 64 << 20;
 
 /// Level 7 takes 1.5 times as long, for files of the same size.
 const ZSTD_LEVEL: i32 = 3;
@@ -867,7 +950,13 @@ fn create_dataset<T: BackendData>(
     let dataset = match store.prepare_change(edit::parent(path))? {
         edit::Version::V2 => edit::new_array::<T>(store, path, shape, &config, is_growing)?,
         edit::Version::V3 => {
-            new_empty_dataset_helper::<T, _>(store.inner.clone(), path, shape, config, is_growing)?
+            let shard_bytes = if store.remote.is_some() {
+                REMOTE_SHARD_BYTES
+            } else {
+                SHARD_BYTES
+            };
+            let store = store.inner.clone();
+            new_empty_dataset_helper::<T, _>(store, path, shape, config, is_growing, shard_bytes)?
         }
     };
     dataset.store_metadata()?;
@@ -885,6 +974,7 @@ fn new_empty_dataset_helper<T: BackendData, S: ?Sized>(
     shape: &Shape,
     config: WriteConfig,
     is_growing: bool,
+    shard_bytes: u64,
 ) -> Result<zarrs::array::Array<S>> {
     let (datatype, fill) = match T::DTYPE {
         ScalarType::U8 => (data_type::uint8(), FillValue::from(0u8)),
@@ -928,20 +1018,12 @@ fn new_empty_dataset_helper<T: BackendData, S: ?Sized>(
         && use_sharding
     {
         let element_size = u64::try_from(fixed_size)?;
-        let compute = if is_growing {
-            compute_growing_shard_shape
+        let shape: Vec<_> = shape.iter().map(|x| *x as u64).collect();
+        let shard_shape = if is_growing {
+            compute_growing_shard_shape(&chunk_size, element_size, &shape)
         } else {
-            compute_shard_shape
+            compute_shard_shape(&chunk_size, element_size, &shape, shard_bytes)
         };
-        let shard_shape = compute(
-            &chunk_size,
-            element_size,
-            shape
-                .iter()
-                .map(|e| u64::try_from(*e))
-                .collect::<Result<Vec<_>, _>>()?
-                .as_slice(),
-        );
 
         let mut sharding_codec_builder = ShardingCodecBuilder::new(
             chunk_size
@@ -958,14 +1040,9 @@ fn new_empty_dataset_helper<T: BackendData, S: ?Sized>(
         if shape.len() == 1 {
             sharding_codec = sharding_codec.with_subchunk_write_order(SubchunkWriteOrder::C);
         }
-        zarrs::array::ArrayBuilder::new(
-            shape.iter().map(|x| *x as u64).collect::<Vec<_>>(),
-            shard_shape.as_slice(),
-            datatype,
-            fill,
-        )
-        .array_to_bytes_codec(Arc::new(sharding_codec))
-        .build(store, path)?
+        zarrs::array::ArrayBuilder::new(shape, shard_shape.as_slice(), datatype, fill)
+            .array_to_bytes_codec(Arc::new(sharding_codec))
+            .build(store, path)?
     } else {
         zarrs::array::ArrayBuilder::new(
             shape.iter().map(|x| *x as u64).collect::<Vec<_>>(),
@@ -1247,7 +1324,8 @@ mod tests {
 
     #[test]
     fn test_sharding_covers_array() {
-        let shape = |chunk: &[u64], shape: &[u64]| compute_shard_shape(chunk, 4, shape);
+        let shape =
+            |chunk: &[u64], shape: &[u64]| compute_shard_shape(chunk, 4, shape, SHARD_BYTES);
         assert_eq!(shape(&[2, 2], &[55, 55]), [56, 56]);
         assert_eq!(shape(&[2, 2], &[55, 110]), [54, 54]);
         assert_eq!(shape(&[16384], &[24_665_818]), [16384 * 1506]);

@@ -218,7 +218,16 @@ pub(super) fn sparse_to_py(mat: DynIndSparseMatrix, py: Python<'_>) -> PyResult<
         py: Python<'_>,
     ) -> PyResult<Bound<'_, PyAny>> {
         let format = if mat.is_csr() { "csr" } else { "csc" };
-        scipy_sparse(py, format, mat.shape(), mat.into_raw_storage())
+        let shape = mat.shape();
+        let (mut offsets, indices, data) = mat.into_raw_storage();
+        // A part of a larger matrix
+        let first = offsets.first().copied().unwrap_or(0);
+        if first != 0 {
+            for x in &mut offsets {
+                *x -= first;
+            }
+        }
+        scipy_sparse(py, format, shape, (offsets, indices, data))
     }
     macro_rules! match_inner {
         ($mat:expr) => {

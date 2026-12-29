@@ -3,9 +3,10 @@
 //!   it is outdated, so it is removed before a change.
 //! - New parts get the zarr version of the store. Python looks for only one.
 
-use super::{ZSTD_LEVEL, ZarrStore};
+use super::{ZSTD_LEVEL, ZarrStore, is_shuffled};
 use anndata::{backend::*, data::Shape};
 use anyhow::{Context, Result};
+use serde_json::json;
 use std::{
     collections::HashSet,
     num::NonZeroU64,
@@ -184,8 +185,12 @@ pub(crate) fn new_array<T: BackendData>(
         _ => chunk_shape(shape, items),
     };
     let chunk = chunk.into_iter().map(|x| NonZeroU64::try_from(x as u64));
-    let compressor: MetadataV2 =
-        serde_json::from_value(serde_json::json!({"id": "zstd", "level": ZSTD_LEVEL}))?;
+    let compressor = if is_shuffled(T::DTYPE, shape.len()) {
+        json!({"id": "blosc", "cname": "zstd", "clevel": ZSTD_LEVEL, "shuffle": 1, "blocksize": 0})
+    } else {
+        json!({"id": "zstd", "level": ZSTD_LEVEL})
+    };
+    let compressor: MetadataV2 = serde_json::from_value(compressor)?;
     let filters: Option<Vec<MetadataV2>> = if is_text {
         serde_json::from_str(r#"[{"id": "vlen-utf8"}]"#)?
     } else {

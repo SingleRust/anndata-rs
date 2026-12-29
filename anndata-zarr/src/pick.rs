@@ -574,6 +574,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0);
         for (layout, chunk) in [
             ("shards", "c/0"),
+            ("shards_blosc", "c/0"),
             ("chunks", "c/0"),
             ("v2", "0"),
             ("v2_blosc", "0"),

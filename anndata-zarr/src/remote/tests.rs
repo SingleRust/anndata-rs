@@ -210,9 +210,10 @@ pub(crate) fn set(store: &ZarrStore, key: &str, value: &Value) {
         .unwrap();
 }
 
-pub(crate) const LAYOUTS: [&str; 11] = [
+pub(crate) const LAYOUTS: [&str; 12] = [
     "shards",
     "shards_raw",
+    "shards_blosc",
     "index_first",
     "chunks",
     "chunks_raw",
@@ -251,11 +252,14 @@ pub(crate) fn create(
     } else {
         let bytes = r#"{"name": "bytes", "configuration": {"endian": "little"}}"#;
         let zstd = r#"{"name": "zstd", "configuration": {"level": 3, "checksum": false}}"#;
+        let blosc = r#"{"name": "blosc", "configuration": {"typesize": 4, "cname": "zstd",
+            "clevel": 1, "shuffle": "shuffle", "blocksize": 0}}"#;
         let order: Vec<usize> = (0..array.ndim()).rev().collect();
         let transpose =
             format!(r#"{{"name": "transpose", "configuration": {{"order": {order:?}}}}}"#);
         let inner = match layout {
             "shards_raw" => bytes.into(),
+            "shards_blosc" => format!("{bytes}, {blosc}"),
             "transposed_in_shards" => {
                 let bytes = bytes.replace("little", "big");
                 format!(r#"{transpose}, {bytes}, {zstd}, {{"name": "crc32c"}}"#)

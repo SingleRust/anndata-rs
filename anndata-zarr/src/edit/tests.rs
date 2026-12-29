@@ -198,6 +198,56 @@ fn test_new_arrays() -> Result<()> {
     Ok(())
 }
 
+/// Old chunks are not part of the new array.
+#[test]
+fn test_new_array_in_place_of_another() -> Result<()> {
+    for version in [Version::V2, Version::V3] {
+        let folder = python_store(version);
+        let store = Zarr::open_rw(folder.path())?;
+        let config = get_default_write_config();
+        for (group, len) in [("g", 50_000), ("g", 3), ("g/h", 40_000)] {
+            let array = Array1::from_iter(0..len);
+            let group = store.open_group(group)?;
+            group.new_array_dataset("x", array.view().into(), config.clone())?;
+            assert_eq!(group.open_dataset("x")?.read_array::<i32, _>()?, array);
+            let empty =
+                group.new_empty_dataset::<i64>("x", &vec![60_000].into(), config.clone())?;
+            assert_eq!(empty.read_array::<i64, _>()?, Array1::<i64>::zeros(60_000));
+        }
+        has_only(folder.path(), version);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_compression() -> Result<()> {
+    macro_rules! codec {
+        ($folder:expr, $type:ty, $array:expr) => {{
+            let store = Zarr::open_rw($folder)?;
+            let array = $array;
+            let config = get_default_write_config();
+            store.new_array_dataset("x", array.view().into(), config)?;
+            assert_eq!(store.open_dataset("x")?.read_array::<$type, _>()?, array);
+            let read = |x: &str| std::fs::read_to_string($folder.join("x").join(x));
+            let text = read("zarr.json").or_else(|_| read(".zarray"))?;
+            let is_blosc = text.contains(r#""blosc""#);
+            assert_eq!(text.matches(r#""zstd""#).count(), 1);
+            store.delete("x")?;
+            if is_blosc { "blosc" } else { "zstd" }
+        }};
+    }
+    for version in [Version::V2, Version::V3] {
+        let folder = python_store(version);
+        let path = folder.path();
+        assert_eq!(codec!(path, i32, Array1::from_iter(0..50_000)), "blosc");
+        assert_eq!(codec!(path, u64, Array1::from_iter(0..50_000)), "blosc");
+        assert_eq!(codec!(path, bool, Array1::from_elem(9, true)), "zstd");
+        assert_eq!(codec!(path, f32, Array1::from_elem(9, 0.5)), "zstd");
+        assert_eq!(codec!(path, i64, Array2::<i64>::ones((300, 200))), "zstd");
+    }
+    Ok(())
+}
+
 #[test]
 fn test_number_of_files() -> Result<()> {
     let folder = python_store(Version::V2);

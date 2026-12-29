@@ -28,8 +28,14 @@ use std::{
 };
 use url::Url;
 use zarrs::array::{
-    ZARR_NAN_F32, ZARR_NAN_F64,
-    codec::{SubchunkWriteOrder, bytes_to_bytes::zstd::ZstdCodec},
+    BytesToBytesCodecTraits, ZARR_NAN_F32, ZARR_NAN_F64,
+    codec::{
+        SubchunkWriteOrder,
+        bytes_to_bytes::{
+            blosc::{BloscCodec, BloscCompressionLevel, BloscCompressor, BloscShuffleMode},
+            zstd::ZstdCodec,
+        },
+    },
     data_type::{
         BoolDataType, Float32DataType, Float64DataType, Int8DataType, Int16DataType, Int32DataType,
         Int64DataType, StringDataType, UInt8DataType, UInt16DataType, UInt32DataType,
@@ -915,7 +921,37 @@ fn compute_shard_shape(
     {
         chunks_per_shard = next;
     }
-    chunk_size.iter().map(|c| c * chunks_per_shard).collect()
+    let shard: Vec<u64> = chunk_size.iter().map(|c| c * chunks_per_shard).collect();
+    grow_narrow_shard(&shard, chunk_size, element_size, shape, max_bytes).unwrap_or(shard)
+}
+
+/// Unlike Python: a narrow matrix, such as 1 million cells and 50 components, is not one file
+/// per chunk. `None`: the array is wide, or the shard is large already.
+fn grow_narrow_shard(
+    shard: &[u64],
+    chunk_size: &[u64],
+    element_size: u64,
+    shape: &[u64],
+    max_bytes: u64,
+) -> Option<Vec<u64>> {
+    let max_bytes = max_bytes.min(REMOTE_SHARD_BYTES);
+    let long = (0..shape.len()).max_by_key(|i| shape[*i].div_ceil(shard[*i]))?;
+    let mut grown = shard.to_vec();
+    grown[long] = chunk_size[long];
+    for i in (0..shape.len()).filter(|i| *i != long) {
+        if grown[i] < shape[i] {
+            grown[i] += chunk_size[i];
+        }
+        if grown[i] < shape[i] {
+            return None;
+        }
+    }
+    let bytes = grown.iter().product::<u64>() * element_size;
+    let n = shape[long]
+        .div_ceil(chunk_size[long])
+        .min(max_bytes / bytes);
+    grown[long] *= n;
+    (grown[long] > shard[long]).then_some(grown)
 }
 
 /// As in Python.
@@ -923,8 +959,31 @@ const SHARD_BYTES: u64 = 1_000_000_000;
 /// Each shard is one request.
 const REMOTE_SHARD_BYTES: u64 = 64 << 20;
 
-/// Level 7 takes 1.5 times as long, for files of the same size.
-const ZSTD_LEVEL: i32 = 3;
+/// Level 3 takes up to 1.5 times as long, for files of the same size.
+const ZSTD_LEVEL: u8 = 1;
+
+/// Whether to sort the data by the place of its bytes before it is compressed.
+///
+/// Sparse indices then take 25% less space and half the time. Decimals and matrices can take
+/// twice the space.
+fn is_shuffled(dtype: ScalarType, n_axes: usize) -> bool {
+    use ScalarType::{I16, I32, I64, U16, U32, U64};
+    n_axes == 1 && matches!(dtype, I16 | I32 | I64 | U16 | U32 | U64)
+}
+
+fn compression(
+    is_shuffled: bool,
+    item_size: Option<usize>,
+) -> Result<Arc<dyn BytesToBytesCodecTraits>> {
+    if !is_shuffled {
+        return Ok(Arc::new(ZstdCodec::new(ZSTD_LEVEL.into(), false)));
+    }
+    let level = BloscCompressionLevel::try_from(ZSTD_LEVEL);
+    let level = level.ok().context("invalid compression level")?;
+    let shuffle = BloscShuffleMode::Shuffle;
+    let codec = BloscCodec::new(BloscCompressor::Zstd, level, None, shuffle, item_size)?;
+    Ok(Arc::new(codec))
+}
 
 /// Shard shape for an array that grows along the first axis: as wide as the array.
 fn compute_growing_shard_shape(chunk_size: &[u64], element_size: u64, shape: &[u64]) -> Vec<u64> {
@@ -947,6 +1006,13 @@ fn create_dataset<T: BackendData>(
     config: WriteConfig,
     is_growing: bool,
 ) -> Result<ZarrDataset> {
+    let name = path.trim_matches('/');
+    let is_in_draft = name.split('/').next().is_some_and(draft::is_draft);
+    let is_old = || store.remote.is_some() || store.path.join(name).exists();
+    if !name.is_empty() && !is_in_draft && is_old() {
+        // Old chunks would become part of the new array
+        draft::delete(store, name)?;
+    }
     let dataset = match store.prepare_change(edit::parent(path))? {
         edit::Version::V2 => edit::new_array::<T>(store, path, shape, &config, is_growing)?,
         edit::Version::V3 => {
@@ -992,6 +1058,8 @@ fn new_empty_dataset_helper<T: BackendData, S: ?Sized>(
     };
 
     let shape = shape.as_ref();
+    let is_shuffled = is_shuffled(T::DTYPE, shape.len());
+    let compression = compression(is_shuffled, datatype.fixed_size())?;
     let chunk_size: Vec<u64> = match config.block_size {
         Some(s) => s
             .as_ref()
@@ -1032,8 +1100,7 @@ fn new_empty_dataset_helper<T: BackendData, S: ?Sized>(
                 .collect::<Result<Vec<NonZeroU64>, _>>()?,
             &datatype,
         );
-        sharding_codec_builder
-            .bytes_to_bytes_codecs(vec![Arc::new(ZstdCodec::new(ZSTD_LEVEL, false))]);
+        sharding_codec_builder.bytes_to_bytes_codecs(vec![compression]);
         // For 1D arrays, use lexicographic ordering to improve performance for contiguous reads.
         // TODO: morton ordering for 2D, possibly: https://github.com/zarrs/zarrs/pull/364
         let mut sharding_codec = sharding_codec_builder.build();
@@ -1050,7 +1117,7 @@ fn new_empty_dataset_helper<T: BackendData, S: ?Sized>(
             datatype,
             fill,
         )
-        .bytes_to_bytes_codecs(vec![Arc::new(ZstdCodec::new(ZSTD_LEVEL, false))])
+        .bytes_to_bytes_codecs(vec![compression])
         .build(store, path)?
     };
 
@@ -1327,7 +1394,7 @@ mod tests {
         let shape =
             |chunk: &[u64], shape: &[u64]| compute_shard_shape(chunk, 4, shape, SHARD_BYTES);
         assert_eq!(shape(&[2, 2], &[55, 55]), [56, 56]);
-        assert_eq!(shape(&[2, 2], &[55, 110]), [54, 54]);
+        assert_eq!(shape(&[2, 2], &[55, 110]), [56, 110]);
         assert_eq!(shape(&[16384], &[24_665_818]), [16384 * 1506]);
         assert_eq!(shape(&[16384], &[16384 * 3]), [16384 * 3]);
         assert_eq!(shape(&[16384], &[16384]), [16384]);
@@ -1335,6 +1402,14 @@ mod tests {
         // At most 1 GB
         assert_eq!(shape(&[100_000_000], &[250_000_000]), [200_000_000]);
         assert_eq!(shape(&[1 << 30], &[1 << 31]), [1 << 30]);
+        // Narrow
+        assert_eq!(shape(&[128, 50], &[50_000, 50]), [50_048, 50]);
+        assert_eq!(shape(&[128, 50], &[1_000_000, 50]), [128 * 2621, 50]);
+        assert_eq!(shape(&[128, 128], &[50_000, 200]), [50_048, 256]);
+        assert_eq!(shape(&[30, 128], &[30, 5_000]), [30, 5_120]);
+        assert_eq!(shape(&[128, 128], &[1_000_000, 2_000]), [8_192, 2_048]);
+        // Wide
+        assert_eq!(shape(&[128, 128], &[50_000, 5_000]), [4_992, 4_992]);
     }
 
     #[test]
@@ -1345,23 +1420,26 @@ mod tests {
                 block_size: Some(vec![2, 2].as_slice().into()),
                 ..Default::default()
             };
-
-            let group = store.new_group("group")?;
-            let dataset =
-                group.new_empty_dataset::<i32>("test", &[55, 110].as_slice().into(), config)?;
-            assert!(dataset.dataset.is_sharded());
-            // At (55, 110) shape with (2, 2) chunks, the shard shape is (54, 54).
-            // And each shard at (54, 54) will not match the array shape because it does not divide evenly i.e., there is a remainder on the edge.
-            // Thus we have on extra shard along each axis and the chunk grid shape is thus (2, 3) i.e., the ceiling of the array shape divided by shard shape.
-            // zarrs considers the chunk grid to be the grid of outer chunks i.e., shards.
-            let arr = Array::from_shape_vec(vec![55, 110], vec![0; 55 * 110])
-                .unwrap()
-                .into_dimensionality::<ndarray::Ix2>()
-                .unwrap();
-            dataset.write_array_slice(arr.view().into(), s![.., ..].as_ref())?;
-            assert_eq!(dataset.dataset.chunk_grid_shape().to_vec(), vec![2, 3]);
-            // writes go a shard at a time, not an inner chunk at a time
-            assert_eq!(dataset.write_block_shape(), Some(vec![54, 54].into()));
+            let shape = [55, 110].as_slice().into();
+            let array = Array2::from_shape_fn((55, 110), |(i, j)| i32::try_from(i * j).unwrap());
+            for (shard_bytes, grid, shard) in [
+                (SHARD_BYTES, [1, 1], [56, 110]),
+                // Shards of (54, 54), with a rest along each axis
+                (54 * 54 * 4, [2, 3], [54, 54]),
+            ] {
+                let inner = store.inner.clone();
+                let new = new_empty_dataset_helper::<i32, _>;
+                let new = new(inner, "/x", &shape, config.clone(), false, shard_bytes)?;
+                new.store_metadata()?;
+                let dataset = store.open_dataset("x")?;
+                assert!(dataset.dataset.is_sharded());
+                dataset.write_array_slice(array.view().into(), s![.., ..].as_ref())?;
+                assert_eq!(dataset.dataset.chunk_grid_shape(), grid);
+                // writes go a shard at a time, not an inner chunk at a time
+                assert_eq!(dataset.write_block_shape(), Some(shard.as_slice().into()));
+                assert_eq!(dataset.read_array::<i32, Ix2>()?, array);
+                store.delete("x")?;
+            }
             Ok(())
         })
     }

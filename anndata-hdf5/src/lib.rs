@@ -20,6 +20,7 @@ use anndata::{
 
 use anyhow::{Context, Ok, Result, bail, ensure};
 use bytemuck::Pod;
+use hdf5::filters::BloscShuffle;
 use hdf5::types::IntSize::{U1, U2, U4, U8};
 use hdf5::{
     File, Group, H5Type, Location, Selection,
@@ -293,7 +294,11 @@ fn new_dataset<T: BackendData>(
             Compression::Gzip(lvl) => builder.deflate(lvl),
             Compression::Zst(lvl) => match dtype {
                 ScalarType::String => builder.shuffle().deflate(1),
-                _ => builder.blosc_zstd(lvl, hdf5::filters::BloscShuffle::Byte),
+                // Sorted by the place of bytes, they can take twice the space
+                ScalarType::F32 | ScalarType::F64 if shape.ndim() > 1 => {
+                    builder.blosc_zstd(lvl, BloscShuffle::None)
+                }
+                _ => builder.blosc_zstd(lvl, BloscShuffle::Byte),
             },
         }
     } else {

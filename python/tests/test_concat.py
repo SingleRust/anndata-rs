@@ -65,6 +65,8 @@ def test_same_as_python(tmp_path, join, source, target, names, array):
         return adata
 
     inputs = [create(3, 0), create(2, 10)]
+    if ad.__version__.startswith("0.9.") and (names, join) == ("different", "inner"):
+        pytest.skip("anndata 0.9 can't concatenate nothing with numpy 2")
     expected = ad.concat(inputs, join=join, fill_value=0)
     if source != "memory":
         for i, adata in enumerate(inputs):

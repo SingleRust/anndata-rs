@@ -10,6 +10,11 @@ from scipy import sparse
 
 from anndata_rs import AnnDataSet, concat, read
 
+# Before 0.11, `anndata` can't write it. 0.11 can, but not with pandas 3, see conftest.py
+IS_PANDAS_3 = int(pd.__version__.split(".")[0]) >= 3
+if not hasattr(ad, "settings") or (IS_PANDAS_3 and not pd.options.future.infer_string):
+    pytest.skip("this anndata can't write such files", allow_module_level=True)
+
 N = 6
 
 

@@ -169,15 +169,24 @@ impl SplitKey {
     }
 }
 
-/// Python's reader is for local stores, and needs `zarr` 3 for format 3.
-fn python_can_read_zarr(py: Python<'_>, path: &Path) -> PyResult<bool> {
-    if !path.join("zarr.json").exists() {
-        return Ok(path.exists());
-    }
-    let version: String = PyModule::import(py, "zarr")?
-        .getattr("__version__")?
-        .extract()?;
-    Ok(!version.starts_with("2."))
+/// The first two numbers of the version, if it is installed.
+fn version_of(py: Python<'_>, package: &str) -> Option<(u32, u32)> {
+    let version = PyModule::import(py, package).ok()?;
+    let version: String = version.getattr("__version__").ok()?.extract().ok()?;
+    let mut numbers = version.split('.').map_while(|x| x.parse().ok());
+    Some((numbers.next()?, numbers.next()?))
+}
+
+/// - Python's reader is only for local stores.
+/// - `zarr` is optional before `anndata` 0.12, which is the first that works with `zarr` 3.
+/// - Format 3 needs `zarr` 3.
+fn python_can_read_zarr(py: Python<'_>, path: &Path) -> bool {
+    path.exists()
+        && match version_of(py, "zarr") {
+            None => false,
+            Some((..3, _)) => !path.join("zarr.json").exists(),
+            Some(_) => version_of(py, "anndata").is_some_and(|x| x >= (0, 12)),
+        }
 }
 
 /// Read a `.h5ad` file or a zarr store.
@@ -213,7 +222,7 @@ pub fn read<'py>(
     }
     let read = match backend {
         H5::NAME => "read_h5ad",
-        Zarr::NAME if python_can_read_zarr(py, &filename)? => "read_zarr",
+        Zarr::NAME if python_can_read_zarr(py, &filename) => "read_zarr",
         Zarr::NAME => {
             let adata = AnnData::new_from(&filename, "r", backend)?;
             return Ok(adata.to_memory(py, None)?.into_pyobject(py)?);

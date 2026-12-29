@@ -9,10 +9,14 @@ import h5py
 import hdf5plugin
 import numpy as np
 import pytest
-from anndata.io import read_elem
 from scipy import io, sparse
 
 from anndata_rs import read_mtx
+
+try:
+    from anndata.io import read_elem
+except ImportError:  # before 0.11
+    from anndata.experimental import read_elem
 
 if TYPE_CHECKING:
     from pathlib import Path

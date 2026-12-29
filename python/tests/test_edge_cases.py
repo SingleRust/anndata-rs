@@ -15,7 +15,6 @@ import numpy as np
 import pandas as pd
 import polars as pl
 import pytest
-import zarr
 
 from anndata_rs import AnnData, AnnDataSet, concat, get_write_options, read
 from anndata_rs import set_write_options as configure
@@ -285,6 +284,10 @@ print(sorted(adata.uns.keys()), adata.uns["dict"])
 @pytest.mark.parametrize("mode", ["r", "r+"])
 def test_unknown_elements(tmp_path: Path, ending: str, mode: str) -> None:
     """They are skipped with a message, which comes from another thread."""
+    if ending == "zarr":
+        pytest.importorskip("zarr")
+    if ad.__version__.startswith("0.9."):
+        pytest.skip("anndata 0.9 can't read records with numpy 2")
     path = tmp_path / f"x.{ending}"
     records = np.array([(1, 2.0)], dtype=[("a", "i4"), ("b", "f4")])
     in_python = ad.AnnData(X, uns={"dict": {"x": 1, "r": records}, "records": records})
@@ -340,12 +343,16 @@ def test_types_in_memory(tmp_path: Path) -> None:
     ad.AnnData(X, obs=obs).write_h5ad(tmp_path / "x.h5ad")
     expected = ad.read_h5ad(tmp_path / "x.h5ad").obs
     found = read(tmp_path / "x.h5ad", "r").to_memory().obs
-    pd.testing.assert_frame_equal(found, expected)
+    # Text depends on the version of pandas
+    text = {"text": object}
+    pd.testing.assert_frame_equal(found.astype(text), expected.astype(text))
 
 
 @backends
 def test_tables_in_uns(tmp_path: Path, ending: str) -> None:
     """Row names and categories are only in the file, but copies have them too."""
+    if ending == "zarr":
+        pytest.importorskip("zarr")
     table = pd.DataFrame(
         {
             "kind": pd.Categorical(["b", "a", "b"], ["b", "a", "c"], ordered=True),
@@ -407,6 +414,7 @@ def test_read_only_folder(tmp_path: Path, ending: str) -> None:
 
 def test_consolidated_while_open(tmp_path: Path) -> None:
     """Python must not see outdated metadata after the next change."""
+    zarr = pytest.importorskip("zarr")
     path = tmp_path / "x.zarr"
     ad.AnnData(X, uns={"a": 1}).write_zarr(path)
     adata = read(path)
@@ -467,6 +475,7 @@ def web_server(tmp_path: Path):
 
 def test_http(tmp_path: Path, web_server: str) -> None:
     """Without a way to list files, the metadata has to be consolidated."""
+    zarr = pytest.importorskip("zarr")
     obs = pd.DataFrame({"kind": pd.Categorical(list("xyxy"))}, index=CELLS)
     uns = {"a": 1, "d": {"e": {"f": 2}}}
     in_python = ad.AnnData(X, obs=obs, uns=uns, obsm={"x": X}, layers={"y": X})

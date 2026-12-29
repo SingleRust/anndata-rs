@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 from importlib.metadata import version
+from importlib.util import find_spec
 from pathlib import Path
 
 import anndata as ad
@@ -20,7 +21,7 @@ from anndata_rs import AnnData, AnnDataSet, concat, read
 hdf5plugin.register()
 
 # Older versions can't read format 3, which we write
-IS_ZARR_3 = not version("zarr").startswith("2.")
+IS_ZARR_3 = find_spec("zarr") and not version("zarr").startswith("2.")
 N_OBS, N_VARS = 300, 40
 ROWS = np.random.default_rng(0).permutation(N_OBS)[:90]
 
@@ -209,6 +210,7 @@ def test_mixed_formats(tmp_path):
 
 @pytest.mark.parametrize("zarr_format", [2, 3])
 def test_python_anndata(tmp_path, zarr_format):
+    pytest.importorskip("zarr")
     path = tmp_path / "a.zarr"
     expected = create(tmp_path / "a.h5ad").to_memory()
     if IS_ZARR_3:

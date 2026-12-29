@@ -666,6 +666,53 @@ mod tests {
         }
     }
 
+    /// Killed at any time while an element is deleted and written again: only this one is missing.
+    #[cfg(unix)]
+    #[test]
+    fn test_stop_without_old() {
+        use crate::driver::tests::stop_everywhere;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.h5");
+        let file = H5::new(&path).unwrap();
+        let root = file.open_group("/").unwrap();
+        for (name, value) in [("a", 1), ("b", 2), ("c", 3)] {
+            write(&root, name, value);
+        }
+        drop(root);
+        file.close().unwrap();
+        let state_with = |b: Option<i32>| {
+            let all = [Some(("a", 1)), b.map(|x| ("b", x)), Some(("c", 3))];
+            let all = all.into_iter().flatten();
+            all.map(|(name, x)| (name.to_owned(), x))
+                .collect::<Vec<_>>()
+        };
+        let states = [Some(2), None, Some(9)].map(state_with);
+
+        let file = H5::open_rw(&path).unwrap();
+        let (copies, paths) = stop_everywhere(&path, || {
+            let root = file.open_group("/").unwrap();
+            root.delete("b").unwrap();
+            let hidden = root.new_hidden_group().unwrap().unwrap();
+            write(&hidden, "b", 9);
+            root.adopt(&hidden, "b").unwrap();
+            drop((root, hidden));
+            file.close().unwrap();
+        });
+        let mut seen = [0; 3];
+        for path in &paths {
+            let file = H5::open_rw(path).unwrap();
+            let found = state(&file);
+            let i = states.iter().position(|x| *x == found);
+            seen[i.expect("a known state")] += 1;
+            commit(&file, 3);
+            file.close().unwrap();
+            assert_eq!(state(&H5::open(path).unwrap()).len(), found.len() + 1);
+        }
+        assert!(seen.iter().all(|x| *x > 0), "{seen:?}");
+        drop(copies);
+    }
+
     /// Any change on the disk fails once. Nothing is missing after the next commit.
     #[cfg(unix)]
     #[test]

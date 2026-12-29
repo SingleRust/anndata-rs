@@ -1,4 +1,6 @@
-use anndata::backend::{Compression, get_default_write_config, set_default_write_config};
+use anndata::backend::{
+    Compression, get_default_write_config, keeps_old, set_default_write_config, set_keep_old,
+};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
@@ -60,6 +62,11 @@ impl PyCompression {
 ///     Dictionary with optional keys:
 ///     - "compression": Compression or None
 ///     - "block_size": list of int or None
+///     - "keep_old": bool, default True. Whether old data stays until the new data is complete.
+///       False is faster for large arrays in .h5ad files: they are deleted first, and written once
+///       instead of twice. If the write fails or the program is killed, this array is gone, but
+///       nothing else. Only for X, layers, obsm, obsp, varm and varp. No effect with zarr, which
+///       writes once anyway.
 ///
 /// Examples
 /// --------
@@ -73,6 +80,8 @@ impl PyCompression {
 /// >>> anndata_rs.set_write_options({
 /// ...     "compression": anndata_rs.Compression.zstd(10)
 /// ... })
+/// >>> # Replace large arrays in .h5ad files faster
+/// >>> anndata_rs.set_write_options({"keep_old": False})
 #[pyfunction]
 #[pyo3(name = "set_write_options", signature = (config))]
 pub fn py_set_default_write_config(config: &Bound<'_, PyDict>) -> PyResult<()> {
@@ -86,6 +95,10 @@ pub fn py_set_default_write_config(config: &Bound<'_, PyDict>) -> PyResult<()> {
         new_config.block_size = value.extract::<Option<Vec<usize>>>()?.map(Into::into);
     }
 
+    if let Some(value) = config.get_item("keep_old")? {
+        set_keep_old(value.extract()?);
+    }
+
     set_default_write_config(new_config);
     Ok(())
 }
@@ -97,7 +110,7 @@ pub fn py_set_default_write_config(config: &Bound<'_, PyDict>) -> PyResult<()> {
 /// Returns
 /// -------
 /// dict
-///     Dictionary with keys "compression" and "block_size".
+///     Dictionary with keys "compression", "block_size" and "keep_old".
 ///
 /// Examples
 /// --------
@@ -118,6 +131,7 @@ pub fn py_get_default_write_config(py: Python<'_>) -> PyResult<Bound<'_, PyDict>
     let dict = PyDict::new(py);
     dict.set_item("compression", compression)?;
     dict.set_item("block_size", block_size)?;
+    dict.set_item("keep_old", keeps_old())?;
 
     Ok(dict)
 }

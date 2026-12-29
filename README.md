@@ -85,6 +85,12 @@ A change replaces an element as a whole. If it fails, because the disk is full o
 - `.h5ad`: what is needed to finish a change is kept in a small journal next to the file, `<name>.h5ad.anndata-journal`, which is deleted at the end. If it is still there after a crash, open the file once with `anndata_rs` for writing. Until then, other programs cannot open the file.
 - Zarr: new data is written next to the old one, and then swapped with it. In object stores, the copy at the end is not atomic. An interrupted one is finished the next time the store is opened for writing.
 
+Keeping the old data means that large arrays in `.h5ad` files are written twice. This is faster, but if it fails, the array that was being replaced is gone (nothing else is):
+
+```python
+anndata_rs.set_write_options({"keep_old": False})
+```
+
 This covers crashes of the program, not power cuts: writes do not wait for the disk.
 
 ## Installation

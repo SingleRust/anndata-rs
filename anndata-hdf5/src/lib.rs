@@ -235,6 +235,10 @@ impl StoreOp<H5> for H5File {
             _ => H5Draft::new(self),
         }
     }
+
+    fn writes_twice(&self, path: &str) -> bool {
+        !draft::is_inside(&self.file, path)
+    }
 }
 
 // Generic GroupOp implementations

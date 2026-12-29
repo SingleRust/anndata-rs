@@ -683,7 +683,7 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
             let new = add(&self.file.open_group("/")?, "X", write)?;
             self.x.swap(&ArrayElem::try_from(new)?);
         } else {
-            self.x.inner()?.save(data, None)?;
+            self.x.save(data, None)?;
         }
         self.finish_set_x(&shape)
     }

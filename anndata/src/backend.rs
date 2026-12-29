@@ -26,7 +26,7 @@ use ndarray::{Array, CowArray, Dimension, Ix0, Ix1, IxDyn, arr0};
 use rayon::prelude::*;
 use serde::Deserialize;
 pub use serde_json::Value;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -153,6 +153,25 @@ pub(crate) fn block_ranges(
 
 thread_local! {
     static DEFAULT_WRITE_CONFIG: RefCell<WriteConfig> = RefCell::new(WriteConfig::default());
+    static KEEP_OLD: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Whether old arrays stay until the new data is complete, which is the default.
+///
+/// `false`: large arrays in HDF5 files are deleted first. This is faster, as the data is written
+/// once instead of twice.
+///
+/// - If the write fails or the program is killed, this array is gone. The rest of the file stays.
+/// - Only for `X`, `layers`, `obsm`, `obsp`, `varm` and `varp`, written by this thread.
+/// - Other backends always keep the old data, as it takes no extra time there.
+pub fn set_keep_old(keep: bool) {
+    KEEP_OLD.set(keep);
+}
+
+/// See [`set_keep_old`].
+#[must_use]
+pub fn keeps_old() -> bool {
+    KEEP_OLD.get()
 }
 
 /// Set the default write configuration for all subsequent write operations.
@@ -274,6 +293,11 @@ pub trait StoreOp<B: Backend + ?Sized> {
     ///
     /// Returns an error if there is no place to write to.
     fn new_draft(&self, only: Option<&str>) -> Result<B::Draft>;
+
+    /// Whether a draft for this element writes its data twice.
+    fn writes_twice(&self, _path: &str) -> bool {
+        false
+    }
 
     /// Whether drafts take no extra time, so that new data uses them too.
     fn commits_by_renaming(&self) -> bool {

@@ -1,7 +1,7 @@
 use crate::{
     backend::{
-        AttributeOp, Backend, DataContainer, DataType, Draft, GroupOp, StoreOp, add, run_isolated,
-        run_on_elements,
+        AttributeOp, Backend, DataContainer, DataType, Draft, GroupOp, StoreOp, add, keeps_old,
+        run_isolated, run_on_elements,
     },
     container::write_placeholder,
     data::array::{Categories, activate_index, write_column, write_indexed},
@@ -652,7 +652,7 @@ impl<B: Backend> InnerArrayElem<B> {
     }
 
     /// Data frames get `index`, if there is one.
-    pub(crate) fn save(&mut self, data: ArrayData, index: Option<&DataFrameIndex>) -> Result<()> {
+    fn save(&mut self, data: ArrayData, index: Option<&DataFrameIndex>) -> Result<()> {
         data.check::<B>()?;
         let mut draft = Draft::new_single(self.container.store()?);
         let (group, name) = draft.replace(&self.container.path(), None)?;
@@ -817,6 +817,38 @@ pub(crate) fn write_array<B: Backend>(
 pub type ArrayElem<B> = Slot<InnerArrayElem<B>>;
 
 impl<B: Backend> ArrayElem<B> {
+    /// Replace the data. Data frames get `index`, if there is one.
+    ///
+    /// The old data stays if this fails, except without [`keeps_old`]: then the slot can be empty.
+    pub(crate) fn save(&self, data: ArrayData, index: Option<&DataFrameIndex>) -> Result<()> {
+        let mut slot = self.lock();
+        let elem = slot.as_mut().context("accessing an empty slot")?;
+        let (store, path) = (elem.container.store()?, elem.container.path());
+        let target = path.to_str().context("non-UTF-8 path")?;
+        if keeps_old() || !store.writes_twice(target.trim_matches('/')) {
+            return elem.save(data, index);
+        }
+
+        elem.container.check_writable()?;
+        data.check::<B>()?;
+        let (folder, name) = target.rsplit_once('/').context("no parent")?;
+        let parent = store.open_group(if folder.is_empty() { "/" } else { folder })?;
+        let (is_cached, cache_enabled) = (elem.element.is_some(), elem.cache_enabled);
+        DataContainer::delete(&elem.container)?;
+        // Closed, so that its space is used again
+        *slot = None;
+        let write = |group: &B::Group, name: &str| write_array(&data, group, name, index);
+        let new = add(&parent, name, write)
+            .with_context(|| format!("{target} is missing now, as its old data was not kept"))?;
+        let mut new = Self::try_from(new)?.extract();
+        if let Some(elem) = &mut new {
+            elem.cache_enabled = cache_enabled;
+            elem.element = is_cached.then_some(data);
+        }
+        *slot = new;
+        Ok(())
+    }
+
     /// Replace the data with what `write` writes. It stays if this fails.
     /// `write` can read it, as it is not locked meanwhile.
     pub(crate) fn replace_with(

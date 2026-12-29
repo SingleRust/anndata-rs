@@ -579,7 +579,13 @@ impl<B: Backend> InnerAxisArrays<B> {
                 let elem = add(&self.container, key, write)?.try_into()?;
                 self.insert(key.to_string(), elem);
             }
-            Some(elem) => elem.inner()?.save(data, index)?,
+            Some(elem) => {
+                let result = elem.save(data, index);
+                if elem.is_none() {
+                    self.remove(key);
+                }
+                result?;
+            }
         }
         self.finish_add(&shape)
     }

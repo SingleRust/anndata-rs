@@ -76,6 +76,17 @@ adata = ad.read("s3://bucket/data.zarr", backed="r")
 adata.write("data.zarr")
 ```
 
+`https://` works too, read-only. If the server cannot list files, the store needs consolidated metadata (`zarr.consolidate_metadata`).
+
+## Changing files
+
+A change replaces an element as a whole. If it fails, because the disk is full or the program is killed, the old data stays:
+
+- `.h5ad`: what is needed to finish a change is kept in a small journal next to the file, `<name>.h5ad.anndata-journal`, which is deleted at the end. If it is still there after a crash, open the file once with `anndata_rs` for writing. Until then, other programs cannot open the file.
+- Zarr: new data is written next to the old one, and then swapped with it. In object stores, the copy at the end is not atomic. An interrupted one is finished the next time the store is opened for writing.
+
+This covers crashes of the program, not power cuts: writes do not wait for the disk.
+
 ## Installation
 
 ### Rust
@@ -84,9 +95,9 @@ Add the crates you need to `Cargo.toml`:
 
 ```toml
 [dependencies]
-anndata = "0.8"
-anndata-hdf5 = "0.5" # HDF5/.h5ad support
-anndata-zarr = "0.2" # Zarr support
+anndata = "0.12"
+anndata-hdf5 = "0.7" # HDF5/.h5ad support
+anndata-zarr = "0.4" # Zarr support
 ```
 
 ### Python from source

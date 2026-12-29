@@ -16,6 +16,7 @@ import pytest
 from scipy import sparse
 
 import anndata_rs
+from anndata_rs import Compression
 
 hdf5plugin.register()
 
@@ -33,19 +34,19 @@ def test_config():
 
     # Example 2: Set Gzip compression with custom block size
     anndata_rs.set_write_options({
-        "compression": anndata_rs.Compression.gzip(9),
+        "compression": Compression.gzip(9),
         "block_size": [1024, 1024],
     })
     config = anndata_rs.get_write_options()
-    assert config["compression"] == anndata_rs.Compression.gzip(9)
+    assert config["compression"] == Compression.gzip(9)
     assert config["block_size"] == [1024, 1024]
 
     # Example 3: Set only compression
     anndata_rs.set_write_options({
-        "compression": anndata_rs.Compression.zstd(10),
+        "compression": Compression.zstd(10),
     })
     config = anndata_rs.get_write_options()
-    assert config["compression"] == anndata_rs.Compression.zstd(10)
+    assert config["compression"] == Compression.zstd(10)
     assert config["block_size"] == [1024, 1024]
 
     anndata_rs.set_write_options({"compression": None, "block_size": None})
@@ -60,7 +61,7 @@ def test_config():
 
 def test_compression(tmp_path):
     filename = h5ad(tmp_path)
-    anndata_rs.set_write_options({"compression": anndata_rs.Compression.gzip(9)})
+    anndata_rs.set_write_options({"compression": Compression.gzip(9)})
 
     data = anndata_rs.AnnData(X=np.random.rand(100, 100), filename=filename)
     data.obs_names = [str(i) for i in range(100)]
@@ -68,7 +69,74 @@ def test_compression(tmp_path):
     data.close()
 
     ad.read_h5ad(filename)
-    anndata_rs.set_write_options({"compression": anndata_rs.Compression.zstd(2)})
+    anndata_rs.set_write_options({"compression": Compression.zstd(2)})
+
+
+@pytest.fixture
+def compress():
+    before = anndata_rs.get_write_options()
+    yield lambda x: anndata_rs.set_write_options({"compression": x})
+    anndata_rs.set_write_options(before)
+
+
+COMPRESSIONS = {
+    "none": None,
+    "auto": Compression.auto(),
+    "lz4": Compression.lz4(),
+    "gzip": Compression.gzip(),
+    **{f"zstd {x}": Compression.zstd(x) for x in (1, 9, 10, 22)},
+}
+
+
+@pytest.mark.parametrize("ending", ["h5ad", "zarr"])
+def test_compressions(tmp_path, ending, compress):
+    """All can be read, and the setting has an effect."""
+    rng = np.random.default_rng(0)
+    n, m = 3_000, 300
+    x = sparse.random(n, m, 0.2, "csr", "f4", rng)
+    x.data = np.ceil(x.data * 8)
+    dense = x[:, :50].toarray()
+    sizes = {}
+    for name, compression in COMPRESSIONS.items():
+        compress(compression)
+        assert anndata_rs.get_write_options()["compression"] == compression
+        file = tmp_path / f"{name}.{ending}"
+        adata = anndata_rs.AnnData(filename=str(file), X=x)
+        adata.obs_names = names = [f"c{i}" for i in range(n)]
+        adata.obsm["dense"] = dense
+        adata.obs["number"] = np.arange(n)
+        # Also when replaced
+        adata.X = x
+        adata.close()
+
+        ours = anndata_rs.read(str(file), backed="r")
+        # For zarr see `test_zarr.py`
+        python = [ad.read_h5ad(file)] if ending == "h5ad" else []
+        for data in (ours, *python):
+            assert (data.X[:] != x).nnz == 0
+            np.testing.assert_array_equal(data.obsm["dense"], dense)
+            np.testing.assert_array_equal(data.obs["number"], np.arange(n))
+            assert list(data.obs_names) == names
+        ours.close()
+        files = [file] if ending == "h5ad" else file.rglob("*")
+        sizes[name] = sum(x.stat().st_size for x in files if x.is_file())
+    none = sizes.pop("none")
+    assert none > 1.5 * sizes["lz4"]
+    assert all(x <= sizes["lz4"] for x in sizes.values()), sizes
+    assert sizes["zstd 22"] <= sizes["zstd 10"] <= 1.01 * sizes["zstd 1"], sizes
+
+
+def test_wrong_levels():
+    for create, levels in {
+        Compression.zstd: (0, 23),
+        Compression.lz4: (0, 10),
+        Compression.gzip: (0, 10),
+    }.items():
+        for level in levels:
+            with pytest.raises(ValueError, match="between 1 and"):
+                create(level)
+    assert repr(Compression.lz4()) == "Compression.lz4(5)"
+    assert repr(Compression.auto()) == "Compression.auto()"
 
 
 @pytest.fixture

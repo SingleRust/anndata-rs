@@ -3,7 +3,7 @@
 //!   it is outdated, so it is removed before a change.
 //! - New parts get the zarr version of the store. Python looks for only one.
 
-use super::{ZSTD_LEVEL, ZarrStore, is_shuffled};
+use super::{AUTO, ZarrStore, is_shuffled};
 use anndata::{backend::*, data::Shape};
 use anyhow::{Context, Result};
 use serde_json::json;
@@ -152,6 +152,24 @@ fn is_default_block(block: &Shape, shape: &[usize]) -> bool {
 }
 
 /// Create a zarr v2 array.
+fn compressor(config: Option<Compression>, is_shuffled: bool) -> Result<Option<MetadataV2>> {
+    let blosc = |name: &str, level: u8| {
+        json!({"id": "blosc", "cname": name, "clevel": level, "shuffle": u8::from(is_shuffled),
+            "blocksize": 0})
+    };
+    let codec = match config {
+        None => return Ok(None),
+        Some(Compression::Auto) => return compressor(Some(AUTO), is_shuffled),
+        Some(Compression::Zst(level)) if is_shuffled => {
+            blosc("zstd", Compression::blosc_level(level))
+        }
+        Some(Compression::Zst(level)) => json!({"id": "zstd", "level": level}),
+        Some(Compression::Lz4(level)) => blosc("lz4", level.clamp(1, 9)),
+        Some(Compression::Gzip(level)) => json!({"id": "gzip", "level": level.clamp(1, 9)}),
+    };
+    Ok(Some(serde_json::from_value(codec)?))
+}
+
 pub(crate) fn new_array<T: BackendData>(
     store: &ZarrStore,
     path: &str,
@@ -185,12 +203,7 @@ pub(crate) fn new_array<T: BackendData>(
         _ => chunk_shape(shape, items),
     };
     let chunk = chunk.into_iter().map(|x| NonZeroU64::try_from(x as u64));
-    let compressor = if is_shuffled(T::DTYPE, shape.len()) {
-        json!({"id": "blosc", "cname": "zstd", "clevel": ZSTD_LEVEL, "shuffle": 1, "blocksize": 0})
-    } else {
-        json!({"id": "zstd", "level": ZSTD_LEVEL})
-    };
-    let compressor: MetadataV2 = serde_json::from_value(compressor)?;
+    let compressor = compressor(config.compression, is_shuffled(T::DTYPE, shape.len()))?;
     let filters: Option<Vec<MetadataV2>> = if is_text {
         serde_json::from_str(r#"[{"id": "vlen-utf8"}]"#)?
     } else {
@@ -201,7 +214,7 @@ pub(crate) fn new_array<T: BackendData>(
         chunk.collect::<Result<Vec<_>, _>>()?,
         DataTypeMetadataV2::Simple(dtype.to_owned()),
         fill,
-        Some(compressor),
+        compressor,
         filters,
     );
     let store: Arc<dyn ReadableWritableListableStorageTraits> = store.inner.clone();

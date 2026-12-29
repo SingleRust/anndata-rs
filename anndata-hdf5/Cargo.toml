@@ -13,9 +13,9 @@ repository = "https://github.com/scverse/anndata-rs"
 anndata = { version = "0.12.0", path = "../anndata" }
 anyhow = "1.0"
 itertools = "0.14"
-hdf5 = { package = "hdf5-metno", version = "0.15.3", features = ["blosc", "blosc-zstd", "static", "zlib"] }
+hdf5 = { package = "hdf5-metno", version = "0.15.3", features = ["blosc", "blosc-lz4", "blosc-zstd", "static", "zlib"] }
 log = "0.4"
-blosc-src = { version = "0.3.0", features = ["zstd"] }
+blosc-src = { version = "0.3.0", features = ["lz4", "zstd"] }
 bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 hdf5-sys = { package = "hdf5-metno-sys", version = "0.12", features = ["static", "zlib"] }
 libz-sys = { version = "1", features = ["libc"], default-features = false }

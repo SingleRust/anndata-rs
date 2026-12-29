@@ -2,7 +2,7 @@ use super::*;
 use crate::Zarr;
 use anndata::data::{ArrayData, SelectInfoElem};
 use anndata::{AnnData, AnnDataOp, ArrayElemOp, AxisArraysOp};
-use ndarray::{Array, Array1, Array2, array};
+use ndarray::{Array, Array1, Array2, Dimension, array};
 use std::path::Path;
 use tempfile::{TempDir, tempdir};
 use zarrs_storage::storage_adapter::performance_metrics::PerformanceMetricsStorageAdapter;
@@ -219,31 +219,89 @@ fn test_new_array_in_place_of_another() -> Result<()> {
     Ok(())
 }
 
+/// Metadata and size in bytes of a new array.
+fn compressed<T, D>(
+    folder: &Path,
+    array: &Array<T, D>,
+    compression: Option<Compression>,
+) -> Result<(String, usize)>
+where
+    T: BackendData + PartialEq,
+    D: Dimension,
+{
+    let store = Zarr::open_rw(folder)?;
+    let config = WriteConfig {
+        compression,
+        block_size: None,
+    };
+    store.new_array_dataset("x", array.view().into(), config)?;
+    assert_eq!(store.open_dataset("x")?.read_array::<T, D>()?, *array);
+    let path = folder.join("x");
+    let read = |x: &str| std::fs::read_to_string(path.join(x));
+    let metadata = read("zarr.json").or_else(|_| read(".zarray"))?;
+    let bytes = files(&path).iter().map(|x| x.1.len()).sum();
+    store.delete("x")?;
+    Ok((metadata.split_whitespace().collect(), bytes))
+}
+
 #[test]
 fn test_compression() -> Result<()> {
-    macro_rules! codec {
-        ($folder:expr, $type:ty, $array:expr) => {{
-            let store = Zarr::open_rw($folder)?;
-            let array = $array;
-            let config = get_default_write_config();
-            store.new_array_dataset("x", array.view().into(), config)?;
-            assert_eq!(store.open_dataset("x")?.read_array::<$type, _>()?, array);
-            let read = |x: &str| std::fs::read_to_string($folder.join("x").join(x));
-            let text = read("zarr.json").or_else(|_| read(".zarray"))?;
-            let is_blosc = text.contains(r#""blosc""#);
-            assert_eq!(text.matches(r#""zstd""#).count(), 1);
-            store.delete("x")?;
-            if is_blosc { "blosc" } else { "zstd" }
-        }};
-    }
+    use Compression::{Auto, Gzip, Lz4, Zst};
     for version in [Version::V2, Version::V3] {
         let folder = python_store(version);
         let path = folder.path();
-        assert_eq!(codec!(path, i32, Array1::from_iter(0..50_000)), "blosc");
-        assert_eq!(codec!(path, u64, Array1::from_iter(0..50_000)), "blosc");
-        assert_eq!(codec!(path, bool, Array1::from_elem(9, true)), "zstd");
-        assert_eq!(codec!(path, f32, Array1::from_elem(9, 0.5)), "zstd");
-        assert_eq!(codec!(path, i64, Array2::<i64>::ones((300, 200))), "zstd");
+        let is_v2 = version == Version::V2;
+        // The name of the codec and its level, for integers and for matrices
+        let blosc = |name: &str, level: u8, shuffle: u8| {
+            let shuffle = if is_v2 {
+                shuffle.to_string()
+            } else {
+                ["\"noshuffle\"", "\"shuffle\""][usize::from(shuffle)].to_owned()
+            };
+            vec![
+                format!(r#""cname":"{name}""#),
+                format!(r#""clevel":{level}"#),
+                format!(r#""shuffle":{shuffle}"#),
+            ]
+        };
+        let plain = |name: &str, level: u8| {
+            let key = if is_v2 { "id" } else { "name" };
+            vec![
+                format!(r#""{key}":"{name}""#),
+                format!(r#""level":{level}"#),
+            ]
+        };
+        let cases = [
+            (Some(Auto), blosc("zstd", 1, 1), plain("zstd", 1)),
+            (Some(Zst(1)), blosc("zstd", 1, 1), plain("zstd", 1)),
+            (Some(Zst(10)), blosc("zstd", 6, 1), plain("zstd", 10)),
+            (Some(Zst(22)), blosc("zstd", 9, 1), plain("zstd", 22)),
+            (Some(Lz4(5)), blosc("lz4", 5, 1), blosc("lz4", 5, 0)),
+            (Some(Gzip(4)), plain("gzip", 4), plain("gzip", 4)),
+            (None, Vec::new(), Vec::new()),
+        ];
+        let line = Array1::from_iter((0..50_000_i32).map(|x| x % 1_000));
+        let matrix = Array2::from_shape_fn((300, 200), |(i, j)| i64::from(i * j % 7 == 0));
+        for (config, for_line, for_matrix) in cases {
+            let results = [
+                (compressed(path, &line, config)?, for_line, 200_000),
+                (compressed(path, &matrix, config)?, for_matrix, 480_000),
+            ];
+            for ((metadata, bytes), expected, all) in results {
+                let is_compressed = config.is_some();
+                assert_eq!(bytes < all / 2, is_compressed, "{config:?}: {bytes}");
+                assert!(is_compressed || bytes >= all, "{config:?}: {bytes}");
+                for x in expected {
+                    assert!(metadata.contains(&x), "{config:?}: no {x} in {metadata}");
+                }
+            }
+            let text = Array1::from_iter((0..3_000).map(|x| format!("text {x}")));
+            compressed(path, &text, config)?;
+            let (metadata, _) = compressed(path, &Array1::from_elem(9, true), config)?;
+            for name in ["zstd", "lz4", "gzip"] {
+                assert!(!metadata.contains(name), "small arrays are not compressed");
+            }
+        }
     }
     Ok(())
 }

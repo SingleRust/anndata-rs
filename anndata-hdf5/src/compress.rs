@@ -91,13 +91,18 @@ impl<'a> ChunkWriter<'a> {
         let chunk = dataset.chunk()?;
         let filters = dataset.create_plist().ok()?.get_filters().ok()?;
         let codec = match filters[..] {
-            [Filter::Blosc(Blosc::ZStd, level, shuffle)] => {
+            [Filter::Blosc(kind, level, shuffle)] => {
+                let name = match kind {
+                    Blosc::ZStd => c"zstd",
+                    Blosc::LZ4 => c"lz4",
+                    _ => return None,
+                };
                 let shuffle = match shuffle {
                     BloscShuffle::None => blosc_src::BLOSC_NOSHUFFLE,
                     BloscShuffle::Byte => blosc_src::BLOSC_SHUFFLE,
                     BloscShuffle::Bit => blosc_src::BLOSC_BITSHUFFLE,
                 };
-                Codec::Blosc(c"zstd", level.into(), shuffle.try_into().ok()?)
+                Codec::Blosc(name, level.into(), shuffle.try_into().ok()?)
             }
             [Filter::Deflate(level)] => Codec::Deflate(level.into()),
             _ => return None,
@@ -436,6 +441,7 @@ mod tests {
             "gzip" => builder.deflate(4),
             "blosc" => builder.blosc_zstd(2, BloscShuffle::Byte),
             "bits" => builder.blosc_zstd(5, BloscShuffle::Bit),
+            "lz4" => builder.blosc_lz4(5, BloscShuffle::Byte),
             _ => builder.shuffle().deflate(4),
         };
         builder.shape(shape).create(name).unwrap()
@@ -471,7 +477,7 @@ mod tests {
             (&[90, 40, 30], &[32, 40, 7]),
         ];
         for (i, (shape, chunk)) in cases.into_iter().enumerate() {
-            for filter in ["blosc", "bits", "gzip", "shuffle"] {
+            for filter in ["blosc", "bits", "lz4", "gzip", "shuffle"] {
                 for is_random in [false, true] {
                     let mut x = 1_u32;
                     let next = |j: usize| {

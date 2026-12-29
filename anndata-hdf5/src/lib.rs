@@ -293,20 +293,23 @@ fn new_dataset<T: BackendData>(
         ScalarType::String => group.new_dataset::<VarLenUnicode>(),
     };
 
-    builder = if let Some(compression) = config.compression {
-        match compression {
-            Compression::Gzip(lvl) => builder.deflate(lvl),
-            Compression::Zst(lvl) => match dtype {
-                ScalarType::String => builder.shuffle().deflate(1),
-                // Sorted by the place of bytes, they can take twice the space
-                ScalarType::F32 | ScalarType::F64 if shape.ndim() > 1 => {
-                    builder.blosc_zstd(lvl, BloscShuffle::None)
-                }
-                _ => builder.blosc_zstd(lvl, BloscShuffle::Byte),
-            },
-        }
+    let is_decimal = matches!(dtype, ScalarType::F32 | ScalarType::F64);
+    let shuffle = if is_decimal && shape.ndim() > 1 {
+        // Sorted by the place of bytes, they can take twice the space
+        BloscShuffle::None
     } else {
-        builder
+        BloscShuffle::Byte
+    };
+    builder = match config.compression {
+        None => builder,
+        Some(Compression::Gzip(level)) => builder.deflate(level.clamp(1, 9)),
+        // Only references, the text itself is never compressed
+        Some(_) if dtype == ScalarType::String => builder.shuffle().deflate(1),
+        Some(Compression::Auto) => builder.blosc_zstd(2, shuffle),
+        Some(Compression::Zst(level)) => {
+            builder.blosc_zstd(Compression::blosc_level(level), shuffle)
+        }
+        Some(Compression::Lz4(level)) => builder.blosc_lz4(level.clamp(1, 9), shuffle),
     };
 
     builder = if let Some(s) = config.block_size {

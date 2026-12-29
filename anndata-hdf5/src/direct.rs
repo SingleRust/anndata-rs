@@ -1162,12 +1162,13 @@ mod tests {
 
     use crate::state::FileState;
 
-    const FILTERS: [&str; 6] = [
+    const FILTERS: [&str; 7] = [
         "none",
         "gzip",
         "shuffle",
         "shuffle+gzip",
         "blosc",
+        "lz4",
         "fletcher32",
     ];
 
@@ -1206,6 +1207,7 @@ mod tests {
             "shuffle" => builder.shuffle(),
             "shuffle+gzip" => builder.shuffle().deflate(4),
             "blosc" => builder.blosc_zstd(3, BloscShuffle::Byte),
+            "lz4" => builder.blosc_lz4(5, BloscShuffle::Byte),
             "fletcher32" => builder.fletcher32(),
             _ => unreachable!(),
         };
@@ -1263,7 +1265,7 @@ mod tests {
             check(&[31, 45, 53], Some(&[7, 11, 13]), filter, |x| x as f32);
         }
         // Incompressible: chunks stay unfiltered.
-        for filter in ["gzip", "shuffle+gzip", "blosc"] {
+        for filter in ["gzip", "shuffle+gzip", "blosc", "lz4"] {
             let noise = |x: u32| x.wrapping_mul(0x9e37_79b9).rotate_left(x % 32);
             check(&[90_000], Some(&[100]), filter, noise);
         }
@@ -1640,10 +1642,7 @@ mod tests {
         assert_eq!(read_new(&file.dataset("zstd").unwrap()), Some(data.clone()));
         let dataset = file.dataset("lz4").unwrap();
         assert!(read_new::<u32>(&dataset).is_none_or(|x| x == data));
-        // Fails if Blosc was built without the codec.
-        if let Ok(x) = dataset.read::<u32, IxDyn>() {
-            assert_eq!(x, data);
-        }
+        assert_eq!(dataset.read::<u32, IxDyn>().unwrap(), data);
     }
 
     #[test]
@@ -1722,7 +1721,7 @@ mod tests {
 
     #[test]
     fn corrupted_chunks_are_not_returned() {
-        for filter in ["gzip", "shuffle+gzip", "blosc"] {
+        for filter in ["gzip", "shuffle+gzip", "blosc", "lz4"] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("x.h5");
             let data = random(&[50_000], |x| x as i32);

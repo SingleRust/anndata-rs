@@ -88,8 +88,29 @@ impl std::error::Error for Unsupported {}
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Compression {
+    /// The default: `zstd` with a fast level that suits the backend.
+    Auto,
+    /// Levels 1 to 9.
     Gzip(u8),
+    /// Levels 1 to 22. See [`blosc_level`](Self::blosc_level) for where there are fewer.
     Zst(u8),
+    /// Levels 1 to 9. Faster than the others, for larger files.
+    Lz4(u8),
+}
+
+impl Compression {
+    /// The level of Blosc that is closest to this level of `zstd`.
+    ///
+    /// Blosc has nine, for the levels 1, 3, 5, ... 15 and 22. It doesn't compress with others.
+    #[must_use]
+    pub const fn blosc_level(zstd: u8) -> u8 {
+        match zstd {
+            0 | 1 => 1,
+            2..=14 => zstd / 2 + 1,
+            15..=18 => 8,
+            _ => 9,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -102,7 +123,7 @@ pub struct WriteConfig {
 impl Default for WriteConfig {
     fn default() -> Self {
         Self {
-            compression: Some(Compression::Zst(2)),
+            compression: Some(Compression::Auto),
             block_size: None,
         }
     }
@@ -990,7 +1011,20 @@ pub fn read_containers<B: Backend, T: Send>(
 
 #[cfg(test)]
 mod tests {
-    use super::{block_ranges, check_memory};
+    use super::{Compression, block_ranges, check_memory};
+
+    #[test]
+    fn test_blosc_level() {
+        // As in Blosc
+        let zstd = |blosc: u8| if blosc < 9 { blosc * 2 - 1 } else { 22 };
+        for level in 0..=u8::MAX {
+            let near = Compression::blosc_level(level);
+            let distance = |x: u8| zstd(x).abs_diff(level);
+            assert!((1..=9).contains(&near), "{level}");
+            let is_closest = (1..=9).all(|x| distance(near) <= distance(x));
+            assert!(is_closest, "{level}: {near}");
+        }
+    }
 
     #[test]
     fn test_check_memory() {

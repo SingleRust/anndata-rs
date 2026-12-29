@@ -33,6 +33,7 @@ use zarrs::array::{
         SubchunkWriteOrder,
         bytes_to_bytes::{
             blosc::{BloscCodec, BloscCompressionLevel, BloscCompressor, BloscShuffleMode},
+            gzip::GzipCodec,
             zstd::ZstdCodec,
         },
     },
@@ -960,7 +961,7 @@ const SHARD_BYTES: u64 = 1_000_000_000;
 const REMOTE_SHARD_BYTES: u64 = 64 << 20;
 
 /// Level 3 takes up to 1.5 times as long, for files of the same size.
-const ZSTD_LEVEL: u8 = 1;
+const AUTO: Compression = Compression::Zst(1);
 
 /// Whether to sort the data by the place of its bytes before it is compressed.
 ///
@@ -971,18 +972,34 @@ fn is_shuffled(dtype: ScalarType, n_axes: usize) -> bool {
     n_axes == 1 && matches!(dtype, I16 | I32 | I64 | U16 | U32 | U64)
 }
 
+/// See `edit::compressor` for version 2.
 fn compression(
+    config: Option<Compression>,
     is_shuffled: bool,
     item_size: Option<usize>,
-) -> Result<Arc<dyn BytesToBytesCodecTraits>> {
-    if !is_shuffled {
-        return Ok(Arc::new(ZstdCodec::new(ZSTD_LEVEL.into(), false)));
-    }
-    let level = BloscCompressionLevel::try_from(ZSTD_LEVEL);
-    let level = level.ok().context("invalid compression level")?;
-    let shuffle = BloscShuffleMode::Shuffle;
-    let codec = BloscCodec::new(BloscCompressor::Zstd, level, None, shuffle, item_size)?;
-    Ok(Arc::new(codec))
+) -> Result<Vec<Arc<dyn BytesToBytesCodecTraits>>> {
+    let blosc = |kind, level| -> Result<Arc<dyn BytesToBytesCodecTraits>> {
+        let level = BloscCompressionLevel::try_from(level);
+        let level = level.ok().context("invalid compression level")?;
+        let shuffle = if is_shuffled {
+            BloscShuffleMode::Shuffle
+        } else {
+            BloscShuffleMode::NoShuffle
+        };
+        let codec = BloscCodec::new(kind, level, None, shuffle, item_size.or(Some(1)))?;
+        Ok(Arc::new(codec))
+    };
+    let codec = match config {
+        None => return Ok(Vec::new()),
+        Some(Compression::Auto) => return compression(Some(AUTO), is_shuffled, item_size),
+        Some(Compression::Zst(level)) if is_shuffled => {
+            blosc(BloscCompressor::Zstd, Compression::blosc_level(level))?
+        }
+        Some(Compression::Zst(level)) => Arc::new(ZstdCodec::new(level.into(), false)),
+        Some(Compression::Lz4(level)) => blosc(BloscCompressor::LZ4, level.clamp(1, 9))?,
+        Some(Compression::Gzip(level)) => Arc::new(GzipCodec::new(level.clamp(1, 9).into())?),
+    };
+    Ok(vec![codec])
 }
 
 /// Shard shape for an array that grows along the first axis: as wide as the array.
@@ -1059,7 +1076,7 @@ fn new_empty_dataset_helper<T: BackendData, S: ?Sized>(
 
     let shape = shape.as_ref();
     let is_shuffled = is_shuffled(T::DTYPE, shape.len());
-    let compression = compression(is_shuffled, datatype.fixed_size())?;
+    let compression = compression(config.compression, is_shuffled, datatype.fixed_size())?;
     let chunk_size: Vec<u64> = match config.block_size {
         Some(s) => s
             .as_ref()
@@ -1100,7 +1117,7 @@ fn new_empty_dataset_helper<T: BackendData, S: ?Sized>(
                 .collect::<Result<Vec<NonZeroU64>, _>>()?,
             &datatype,
         );
-        sharding_codec_builder.bytes_to_bytes_codecs(vec![compression]);
+        sharding_codec_builder.bytes_to_bytes_codecs(compression);
         // For 1D arrays, use lexicographic ordering to improve performance for contiguous reads.
         // TODO: morton ordering for 2D, possibly: https://github.com/zarrs/zarrs/pull/364
         let mut sharding_codec = sharding_codec_builder.build();
@@ -1117,7 +1134,7 @@ fn new_empty_dataset_helper<T: BackendData, S: ?Sized>(
             datatype,
             fill,
         )
-        .bytes_to_bytes_codecs(vec![compression])
+        .bytes_to_bytes_codecs(compression)
         .build(store, path)?
     };
 

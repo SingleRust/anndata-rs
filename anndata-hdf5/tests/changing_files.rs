@@ -30,8 +30,13 @@ fn config(compression: Option<Compression>, block: &[usize]) -> WriteConfig {
     }
 }
 
-const COMPRESSIONS: [Option<Compression>; 3] =
-    [None, Some(Compression::Gzip(2)), Some(Compression::Zst(2))];
+const COMPRESSIONS: [Option<Compression>; 5] = [
+    None,
+    Some(Compression::Auto),
+    Some(Compression::Gzip(2)),
+    Some(Compression::Lz4(5)),
+    Some(Compression::Zst(9)),
+];
 
 fn rows(dataset: &H5Dataset, rows: Range<usize>) -> Vec<i32> {
     dataset

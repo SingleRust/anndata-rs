@@ -15,7 +15,15 @@ import pytest
 from scipy.sparse import csr_matrix
 from scipy.sparse import random as random_sparse
 
-from anndata_rs import AnnData, AnnDataSet, concat, read
+from anndata_rs import (
+    AnnData,
+    AnnDataSet,
+    Compression,
+    concat,
+    get_write_options,
+    read,
+    set_write_options,
+)
 
 # h5py needs the Blosc filter to read what the HDF5 backend writes (importing already does this)
 hdf5plugin.register()
@@ -208,18 +216,53 @@ def test_mixed_formats(tmp_path):
     assert [x.X[:].shape for x in adatas] == [(N_OBS, N_VARS)] * 2
 
 
-@pytest.mark.parametrize("zarr_format", [2, 3])
-def test_python_anndata(tmp_path, zarr_format):
+def write_in_python(data: ad.AnnData, path, zarr_format) -> None:
     pytest.importorskip("zarr")
-    path = tmp_path / "a.zarr"
-    expected = create(tmp_path / "a.h5ad").to_memory()
     if IS_ZARR_3:
         with ad.settings.override(zarr_write_format=zarr_format):
-            expected.write_zarr(path)
+            data.write_zarr(path)
     elif zarr_format == 2:
-        expected.write_zarr(path)
+        data.write_zarr(path)
     else:
         pytest.skip("needs zarr 3")
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_compressions(tmp_path, zarr_format):
+    """Python can read each of them, also in its own stores."""
+    path = tmp_path / "a.zarr"
+    expected = create(tmp_path / "a.h5ad").to_memory()
+    write_in_python(expected, path, zarr_format)
+    options = get_write_options()
+    try:
+        for i, compression in enumerate([
+            None,
+            Compression.auto(),
+            Compression.lz4(),
+            Compression.gzip(),
+            Compression.zstd(22),
+        ]):
+            set_write_options({"compression": compression})
+            adata = read(path)
+            adata.X = expected.X = random_sparse(
+                N_OBS, N_VARS, 0.2, "csr", random_state=i
+            )
+            adata.obsm["dense"] = expected.obsm["dense"] = expected.obsm["dense"] + 1
+            adata.obs["text"] = expected.obs["text"] = [
+                f"{i} {x}" for x in range(N_OBS)
+            ]
+            adata.close()
+            assert_same(ad.read_zarr(path), expected)
+            assert_same(read(path, backed="r"), expected)
+    finally:
+        set_write_options(options)
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_python_anndata(tmp_path, zarr_format):
+    path = tmp_path / "a.zarr"
+    expected = create(tmp_path / "a.h5ad").to_memory()
+    write_in_python(expected, path, zarr_format)
     assert (path / ".zgroup").exists() == (zarr_format == 2)
     assert (path / "zarr.json").exists() == (zarr_format == 3)
     assert_same(read(path, backed="r"), expected)

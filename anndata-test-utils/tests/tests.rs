@@ -469,7 +469,7 @@ fn test_write_config_reaches_sparse_path() {
     set_default_write_config(WriteConfig::default());
     assert_eq!(
         get_default_write_config().compression,
-        Some(Compression::Zst(2))
+        Some(Compression::Auto)
     );
 
     assert!(

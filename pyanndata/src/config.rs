@@ -4,7 +4,13 @@ use anndata::backend::{
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-/// Compression algorithm for data storage
+/// How to compress new data.
+///
+/// - `auto()`: the default, `zstd` with a fast level that suits the format
+/// - `lz4()`: faster to write with few cores, larger files
+/// - `zstd(9)`: slightly smaller files, much slower to write
+/// - `gzip()`: `.h5ad` files that need no plugin in other programs
+/// - `None` instead of one of these: no compression
 #[pyclass(from_py_object, name = "Compression")]
 #[derive(Clone, PartialEq, Eq)]
 pub struct PyCompression {
@@ -13,8 +19,31 @@ pub struct PyCompression {
 
 #[pymethods]
 impl PyCompression {
+    /// The default: Zstandard with a fast level that suits the format
+    #[staticmethod]
+    const fn auto() -> Self {
+        Self {
+            inner: Compression::Auto,
+        }
+    }
+
+    /// LZ4 with a level from 1 to 9. The level changes little.
+    #[staticmethod]
+    #[pyo3(signature = (level = 5))]
+    fn lz4(level: u8) -> PyResult<Self> {
+        if !(1..=9).contains(&level) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "LZ4 compression level must be between 1 and 9",
+            ));
+        }
+        Ok(Self {
+            inner: Compression::Lz4(level),
+        })
+    }
+
     /// Create a Gzip compression with the specified level (1-9)
     #[staticmethod]
+    #[pyo3(signature = (level = 4))]
     fn gzip(level: u8) -> PyResult<Self> {
         if !(1..=9).contains(&level) {
             return Err(pyo3::exceptions::PyValueError::new_err(
@@ -27,7 +56,11 @@ impl PyCompression {
     }
 
     /// Create a Zstandard compression with the specified level (1-22)
+    ///
+    /// `.h5ad` files and integers in zarr have nine levels: 1, 3, 5, ... 15 and 22. The closest
+    /// one is used.
     #[staticmethod]
+    #[pyo3(signature = (level = 2))]
     fn zstd(level: u8) -> PyResult<Self> {
         if !(1..=22).contains(&level) {
             return Err(pyo3::exceptions::PyValueError::new_err(
@@ -45,6 +78,8 @@ impl PyCompression {
 
     fn __repr__(&self) -> String {
         match self.inner {
+            Compression::Auto => "Compression.auto()".to_owned(),
+            Compression::Lz4(level) => format!("Compression.lz4({level})"),
             Compression::Gzip(level) => format!("Compression.gzip({level})"),
             Compression::Zst(level) => format!("Compression.zstd({level})"),
         }
@@ -60,7 +95,8 @@ impl PyCompression {
 /// ----------
 /// config : dict, optional
 ///     Dictionary with optional keys:
-///     - "compression": Compression or None
+///     - "compression": Compression or None, which doesn't compress. Elements that are already in
+///       a file keep theirs until they are replaced.
 ///     - "block_size": list of int or None
 ///     - "keep_old": bool, default True. Whether old data stays until the new data is complete.
 ///       False is faster for large arrays in .h5ad files: they are deleted first, and written once
@@ -76,6 +112,8 @@ impl PyCompression {
 /// ...     "compression": anndata_rs.Compression.gzip(9),
 /// ...     "block_size": [1024, 1024],
 /// ... })
+/// >>> # Write faster with few cores, for larger files
+/// >>> anndata_rs.set_write_options({"compression": anndata_rs.Compression.lz4()})
 /// >>> # Set only compression
 /// >>> anndata_rs.set_write_options({
 /// ...     "compression": anndata_rs.Compression.zstd(10)
@@ -117,7 +155,7 @@ pub fn py_set_default_write_config(config: &Bound<'_, PyDict>) -> PyResult<()> {
 /// >>> import anndata_rs
 /// >>> config = anndata_rs.get_write_options()
 /// >>> print(config["compression"])
-/// Compression.zstd(2)
+/// Compression.auto()
 /// >>> print(config["block_size"])
 /// None
 #[pyfunction]

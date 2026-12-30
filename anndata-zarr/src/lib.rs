@@ -8,11 +8,12 @@ mod read_only;
 mod remote;
 mod runtime;
 
-pub use address::is_remote;
 use anndata::{
     backend::*,
     data::{DynArray, DynCowArray, SelectInfoBounds, SelectInfoElem, SelectInfoElemBounds, Shape},
 };
+
+pub use address::is_remote;
 pub use draft::ZarrDraft;
 
 use crate::{

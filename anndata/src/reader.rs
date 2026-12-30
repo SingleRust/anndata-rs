@@ -500,20 +500,7 @@ where
     T: Value,
     I: SpIndex,
 {
-    // The header can have any number
-    let mut offsets = Vec::new();
-    let too_large = || format!("no memory for a matrix with {} rows", rows.len());
-    let n_offsets = rows.len().checked_add(1).with_context(too_large)?;
-    offsets
-        .try_reserve_exact(n_offsets)
-        .with_context(too_large)?;
-    offsets.resize(n_offsets, 0);
-    for row in parts.iter().flat_map(|x| &x.rows) {
-        offsets[row.index() - rows.start + 1] += 1;
-    }
-    for i in 0..rows.len() {
-        offsets[i + 1] += offsets[i];
-    }
+    let mut offsets = to_offsets(&rows, &parts)?;
     let n = offsets[rows.len()];
 
     let (mut cols, mut values) = (Vec::new(), Vec::new());
@@ -554,26 +541,55 @@ where
     drop(unsorted);
 
     if has_duplicates {
-        let mut n = 0;
-        let mut start = 0;
-        for end in &mut offsets[1..] {
-            let first = n;
-            for i in start..*end {
-                if n > first && cols[n - 1] == cols[i] {
-                    let sum = values[n - 1].add(values[i]);
-                    values[n - 1] = sum.context("the sum of duplicate entries is too large")?;
-                } else {
-                    (cols[n], values[n]) = (cols[i], values[i]);
-                    n += 1;
-                }
-            }
-            start = mem::replace(end, n);
-        }
-        cols.truncate(n);
-        values.truncate(n);
+        sum_duplicates(&mut offsets, &mut cols, &mut values)?;
     }
     let offsets = offsets.into_iter().map(|x| x as u64).collect();
     Ok(CsMatI::new((rows.len(), n_cols), offsets, cols, values))
+}
+
+/// Where each row starts, and the end of the last one.
+fn to_offsets<T, I: SpIndex>(rows: &Range<usize>, parts: &[Entries<T, I>]) -> Result<Vec<usize>> {
+    // The header can have any number
+    let mut offsets = Vec::new();
+    let too_large = || format!("no memory for a matrix with {} rows", rows.len());
+    let n_offsets = rows.len().checked_add(1).with_context(too_large)?;
+    offsets
+        .try_reserve_exact(n_offsets)
+        .with_context(too_large)?;
+    offsets.resize(n_offsets, 0);
+    for row in parts.iter().flat_map(|x| &x.rows) {
+        offsets[row.index() - rows.start + 1] += 1;
+    }
+    for i in 0..rows.len() {
+        offsets[i + 1] += offsets[i];
+    }
+    Ok(offsets)
+}
+
+/// Each row must be sorted.
+fn sum_duplicates<T: Value, I: SpIndex>(
+    offsets: &mut [usize],
+    cols: &mut Vec<I>,
+    values: &mut Vec<T>,
+) -> Result<()> {
+    let mut n = 0;
+    let mut start = 0;
+    for end in &mut offsets[1..] {
+        let first = n;
+        for i in start..*end {
+            if n > first && cols[n - 1] == cols[i] {
+                let sum = values[n - 1].add(values[i]);
+                values[n - 1] = sum.context("the sum of duplicate entries is too large")?;
+            } else {
+                (cols[n], values[n]) = (cols[i], values[i]);
+                n += 1;
+            }
+        }
+        start = mem::replace(end, n);
+    }
+    cols.truncate(n);
+    values.truncate(n);
+    Ok(())
 }
 
 /// Some rows of the matrix, filled by one thread.

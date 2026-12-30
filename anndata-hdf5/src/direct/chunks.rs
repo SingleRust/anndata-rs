@@ -69,26 +69,61 @@ struct Scratch {
     inflate: Option<Decompressor>,
 }
 
+/// `None`: one is not supported.
+fn to_codecs(dataset: &Dataset, item: usize) -> Option<Vec<Codec>> {
+    // `Dataset::filters` returns none if one is unknown.
+    let filters = dataset.create_plist().ok()?.get_filters().ok()?;
+    let to_codec = |filter: &Filter| match filter {
+        Filter::Deflate(_) => Some(Codec::Deflate),
+        Filter::Shuffle => Some(Codec::Shuffle(item)),
+        Filter::Blosc(..) => Some(Codec::Blosc),
+        _ => None,
+    };
+    filters.iter().map(to_codec).collect()
+}
+
+/// All chunks of the grid. `None`: some are missing, or the file is damaged.
+fn find_chunks(dataset: &Dataset, chunk: &[usize], grid_shape: &[usize]) -> Option<Vec<Location>> {
+    // Unwritten chunks have no location, and shapes can be damaged
+    let n_chunks = grid_shape
+        .iter()
+        .try_fold(1_usize, |a, b| a.checked_mul(*b))?;
+    if dataset.num_chunks()? != n_chunks {
+        return None;
+    }
+    let mut slots: Vec<Option<Location>> = vec![None; n_chunks];
+    let mut valid = true;
+    dataset
+        .chunks_visit(|info| {
+            let mut index = Some(0);
+            for ((&start, &c), &n) in info.offset.iter().zip(chunk).zip(grid_shape) {
+                let start = to_usize(start);
+                let position = start / c;
+                index = index
+                    .filter(|_| start.is_multiple_of(c) && position < n)
+                    .map(|i| i * n + position);
+            }
+            let location = Location {
+                offset: info.addr,
+                size: to_usize(info.size),
+                skipped: info.filter_mask,
+            };
+            let is_new = index.is_some_and(|i| slots[i].replace(location).is_none());
+            valid &= is_new;
+            0
+        })
+        .ok()?;
+    let locations = slots.into_iter().collect::<Option<Vec<_>>>()?;
+    valid.then_some(locations)
+}
+
 impl Chunks {
     pub(super) fn locate(dataset: &Dataset, shape: &[usize], item: usize) -> Option<Self> {
         let chunk = dataset.chunk()?;
         if chunk.len() != shape.len() || chunk.contains(&0) {
             return None;
         }
-        // `Dataset::filters` returns none if one is unknown.
-        let filters = dataset
-            .create_plist()
-            .ok()?
-            .get_filters()
-            .ok()?
-            .iter()
-            .map(|filter| match filter {
-                Filter::Deflate(_) => Some(Codec::Deflate),
-                Filter::Shuffle => Some(Codec::Shuffle(item)),
-                Filter::Blosc(..) => Some(Codec::Blosc),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()?;
+        let filters = to_codecs(dataset, item)?;
         if filters.len() > 2 || stores_partial_chunks_unfiltered(dataset)? {
             return None;
         }
@@ -98,42 +133,8 @@ impl Chunks {
             .zip(&chunk)
             .map(|(&n, &c)| n.div_ceil(c))
             .collect();
-        // Unwritten chunks have no location, and shapes can be damaged
-        let n_chunks = grid_shape
-            .iter()
-            .try_fold(1_usize, |a, b| a.checked_mul(*b))?;
-        if dataset.num_chunks()? != n_chunks {
-            return None;
-        }
-        let mut slots: Vec<Option<Location>> = vec![None; n_chunks];
-        let mut valid = true;
-        dataset
-            .chunks_visit(|info| {
-                let mut index = Some(0);
-                for ((&start, &c), &n) in info.offset.iter().zip(&chunk).zip(&grid_shape) {
-                    let start = to_usize(start);
-                    let position = start / c;
-                    index = index
-                        .filter(|_| start.is_multiple_of(c) && position < n)
-                        .map(|i| i * n + position);
-                }
-                let location = Location {
-                    offset: info.addr,
-                    size: to_usize(info.size),
-                    skipped: info.filter_mask,
-                };
-                let is_new = index.is_some_and(|i| slots[i].replace(location).is_none());
-                valid &= is_new;
-                0
-            })
-            .ok()?;
-        let locations = slots.into_iter().collect::<Option<Vec<_>>>()?;
-        if !valid {
-            return None;
-        }
-
         Some(Self {
-            locations,
+            locations: find_chunks(dataset, &chunk, &grid_shape)?,
             per_band: grid_shape[1..].iter().product(),
             chunk_bytes: chunk.iter().product::<usize>().checked_mul(item)?,
             grid: Grid {
@@ -199,39 +200,17 @@ impl Chunks {
         }
 
         // Keep the last band if partly needed, and more after small reads.
-        let mut n_ahead = 0;
         let n_missing = pieces.len() + usize::from(unfinished.is_some());
-        if is_next && n_missing > 0 {
-            let n_tasks = rayon::current_num_threads().div_ceil(self.per_band);
-            n_ahead = n_tasks.saturating_sub(n_missing);
-            n_ahead = n_ahead.min(max_kept.saturating_sub(1));
-        }
+        let n_ahead = if is_next {
+            self.n_ahead(n_missing, max_kept)
+        } else {
+            0
+        };
         let ahead = (last + 1..total.div_ceil(size)).take(n_ahead);
-        let mut decoded: Vec<(usize, usize, Vec<u8>)> = unfinished
-            .is_some()
-            .then_some(last)
-            .into_iter()
-            .chain(ahead)
-            .map(|band| {
-                let n = size.min(total - band * size);
-                (band, n, Vec::with_capacity(n * row_bytes))
-            })
-            .collect();
-        pieces.extend(decoded.iter_mut().map(|(band, n, bytes)| Piece {
-            band: *band,
-            rows: 0..*n,
-            out: Output::new(&mut bytes.spare_capacity_mut()[..*n * row_bytes]),
-        }));
-        self.read_pieces(file, &pieces, SERIAL_BYTES_FILTERED)?;
-        drop(pieces);
-
+        let whole = unfinished.iter().map(|_| last).chain(ahead);
+        let whole = self.read_bands(file, pieces, whole, row_bytes)?;
         kept.end = rows.end;
-        kept.bands
-            .extend(decoded.into_iter().map(|(index, n, mut bytes)| {
-                // SAFETY: fully written by `read_pieces`.
-                unsafe { bytes.set_len(n * row_bytes) };
-                Band { index, bytes }
-            }));
+        kept.bands.extend(whole);
         if let Some((bytes, out)) = unfinished {
             let band = kept.bands.iter().find(|x| x.index == last)?;
             copy(&band.bytes[bytes], out);
@@ -244,6 +223,48 @@ impl Chunks {
         }
         *self.kept.lock().ok()? = kept;
         Some(())
+    }
+
+    /// Bands to decode for the next reads: as many as there are idle threads.
+    fn n_ahead(&self, n_missing: usize, max_kept: usize) -> usize {
+        if n_missing == 0 {
+            return 0;
+        }
+        let n_tasks = rayon::current_num_threads().div_ceil(self.per_band);
+        n_tasks
+            .saturating_sub(n_missing)
+            .min(max_kept.saturating_sub(1))
+    }
+
+    /// Read `pieces`, and return the bands `whole`.
+    fn read_bands(
+        &self,
+        file: &OpenFile,
+        pieces: Vec<Piece>,
+        whole: impl Iterator<Item = usize>,
+        row_bytes: usize,
+    ) -> Option<Vec<Band>> {
+        let (size, total) = (self.grid.chunk[0], self.grid.shape[0]);
+        let mut decoded: Vec<(usize, usize, Vec<u8>)> = whole
+            .map(|band| {
+                let n = size.min(total - band * size);
+                (band, n, Vec::with_capacity(n * row_bytes))
+            })
+            .collect();
+        let mut pieces = pieces;
+        pieces.extend(decoded.iter_mut().map(|(band, n, bytes)| Piece {
+            band: *band,
+            rows: 0..*n,
+            out: Output::new(&mut bytes.spare_capacity_mut()[..*n * row_bytes]),
+        }));
+        self.read_pieces(file, &pieces, SERIAL_BYTES_FILTERED)?;
+        drop(pieces);
+        let bands = decoded.into_iter().map(|(index, n, mut bytes)| {
+            // SAFETY: fully written by `read_pieces`.
+            unsafe { bytes.set_len(n * row_bytes) };
+            Band { index, bytes }
+        });
+        Some(bands.collect())
     }
 
     /// Read many ranges of rows: each chunk once.

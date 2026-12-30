@@ -1,4 +1,4 @@
-//! Changes that others see completely or not at all.
+//! Changes, in an order in which nobody can read a part of an element as if it was complete.
 
 use super::{RemoteStore, other};
 use crate::{is_metadata, runtime::RUNTIME};

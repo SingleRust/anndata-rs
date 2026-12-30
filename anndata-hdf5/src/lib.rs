@@ -32,7 +32,9 @@ use hdf5::{
 use itertools::Itertools;
 use ndarray::{Array, ArrayD, ArrayView, CowArray, Dimension, IxDyn, SliceInfo};
 use std::collections::HashMap;
-use std::ops::{Deref, Range};
+use std::ops::Deref;
+#[cfg(unix)]
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 

@@ -14,7 +14,7 @@ use anyhow::Result;
 use ndarray::{Array, ArrayD, Axis, Dimension, Ix1};
 use std::ops::Range;
 use zarrs::array::{ArrayShardedExt, ArrayShardedReadableExt, ArraySubset};
-use zarrs_storage::byte_range::ByteRange;
+use zarrs_storage::{StoreKey, byte_range::ByteRange};
 
 /// Guess for a string.
 const STRING_BYTES: u64 = 16;
@@ -31,6 +31,45 @@ fn to_selection(subset: &ArraySubset) -> Vec<SelectInfoElem> {
     ranges
         .map(|x| (to_usize(x.start)..to_usize(x.end)).into())
         .collect()
+}
+
+/// The part of an axis to read, and which of it to keep. `None`: all.
+fn to_range(selected: &SelectInfoElemBounds) -> (Range<u64>, Option<Vec<usize>>) {
+    if let SelectInfoElemBounds::Slice(x) = selected
+        && x.step == 1
+    {
+        return (x.start as u64..x.end as u64, None);
+    }
+    let mut picks = selected.to_vec();
+    let start = picks.iter().min().map_or(0, |x| *x);
+    let end = picks.iter().max().map_or(0, |x| *x + 1);
+    for x in &mut picks {
+        *x -= start;
+    }
+    (start as u64..end as u64, Some(picks))
+}
+
+/// Chunks next to each other, and the rows to keep of them. A chunk has `unit` rows, a run up to
+/// `max_rows`.
+fn to_runs(
+    sorted_rows: impl Iterator<Item = u64>,
+    unit: u64,
+    max_rows: u64,
+) -> Vec<(Range<u64>, Vec<u64>)> {
+    let mut runs: Vec<(Range<u64>, Vec<u64>)> = Vec::new();
+    for row in sorted_rows {
+        let chunk = row / unit;
+        match runs.last_mut() {
+            Some((chunks, run))
+                if chunk <= chunks.end && (chunk + 1 - chunks.start) * unit <= max_rows =>
+            {
+                chunks.end = chunk + 1;
+                run.push(row);
+            }
+            _ => runs.push((chunk..chunk + 1, vec![row])),
+        }
+    }
+    runs
 }
 
 /// Cut at multiples of `step`.
@@ -88,34 +127,49 @@ impl ZarrDataset {
                 });
             }
         }
-        if let (false, Some(chunk)) = (shards.is_empty(), chunk) {
-            let shard = array.chunk_shape(&vec![0; array.dimensionality()])?;
-            let n_chunks: u64 = shard
-                .iter()
-                .zip(&*chunk)
-                .map(|(a, b)| a.get() / *b)
-                .product();
-            // Offset and size of each chunk, and a checksum
-            let index = Part::Tail(16 * n_chunks + 4);
-            let indexes = shards.iter().map(|x| Wanted {
-                key: x.0.clone(),
-                part: index.clone(),
-                n_reads: 1,
-            });
-            RemoteStore::wait(remote.load(indexes.collect()))?;
-            let grid = array.subchunk_grid();
-            for (key, overlap) in shards {
-                let chunks = grid.chunks_in_array_subset(&overlap)?;
-                for i in &chunks.map_or_else(Vec::new, |x| x.indices().into_iter().collect()) {
-                    if let Some(ByteRange::FromStart(start, Some(n))) =
-                        array.subchunk_byte_range(&self.cache, i)?
-                    {
-                        wanted.push(Wanted {
-                            key: key.clone(),
-                            part: Part::Range(start..start.saturating_add(n)),
-                            n_reads: 1,
-                        });
-                    }
+        if !shards.is_empty() {
+            wanted.extend(self.wanted_in_shards(remote, shards)?);
+        }
+        Ok(wanted)
+    }
+
+    /// Single chunks of shards. Loads the indexes, which have their places.
+    fn wanted_in_shards(
+        &self,
+        remote: &RemoteStore,
+        shards: Vec<(StoreKey, ArraySubset)>,
+    ) -> Result<Vec<Wanted>> {
+        let array = &self.dataset;
+        let Some(chunk) = array.subchunk_shape() else {
+            return Ok(Vec::new());
+        };
+        let shard = array.chunk_shape(&vec![0; array.dimensionality()])?;
+        let n_chunks: u64 = shard
+            .iter()
+            .zip(&*chunk)
+            .map(|(a, b)| a.get() / *b)
+            .product();
+        // Offset and size of each chunk, and a checksum
+        let index = Part::Tail(16 * n_chunks + 4);
+        let indexes = shards.iter().map(|x| Wanted {
+            key: x.0.clone(),
+            part: index.clone(),
+            n_reads: 1,
+        });
+        RemoteStore::wait(remote.load(indexes.collect()))?;
+        let grid = array.subchunk_grid();
+        let mut wanted = Vec::new();
+        for (key, overlap) in shards {
+            let chunks = grid.chunks_in_array_subset(&overlap)?;
+            for i in &chunks.map_or_else(Vec::new, |x| x.indices().into_iter().collect()) {
+                if let Some(ByteRange::FromStart(start, Some(n))) =
+                    array.subchunk_byte_range(&self.cache, i)?
+                {
+                    wanted.push(Wanted {
+                        key: key.clone(),
+                        part: Part::Range(start..start.saturating_add(n)),
+                        n_reads: 1,
+                    });
                 }
             }
         }
@@ -128,25 +182,7 @@ impl ZarrDataset {
         bounds: &SelectInfoBounds<'_>,
         limits: Limits,
     ) -> Result<(Vec<Piece>, Option<Vec<usize>>)> {
-        let mut ranges = Vec::new();
-        let mut picks = Vec::new();
-        for x in bounds.iter() {
-            if let SelectInfoElemBounds::Slice(x) = x
-                && x.step == 1
-            {
-                ranges.push(x.start as u64..x.end as u64);
-                picks.push(None);
-            } else {
-                let mut x = x.to_vec();
-                let start = x.iter().min().map_or(0, |x| *x);
-                let end = x.iter().max().map_or(0, |x| *x + 1);
-                for x in &mut x {
-                    *x -= start;
-                }
-                ranges.push(start as u64..end as u64);
-                picks.push(Some(x));
-            }
-        }
+        let (ranges, mut picks): (Vec<_>, Vec<_>) = bounds.iter().map(to_range).unzip();
         let rows = ranges[0].clone();
         let picked = picks[0].take();
         let columns = ranges[1..].iter().map(|x| x.end - x.start);
@@ -186,21 +222,9 @@ impl ZarrDataset {
         // Only chunks with picked rows
         let mut order: Vec<usize> = (0..picked.len()).collect();
         order.sort_by_key(|i| picked[*i]);
-        let mut runs: Vec<(Range<u64>, Vec<u64>)> = Vec::new();
-        for i in &order {
-            let row = rows.start + picked[*i] as u64;
-            let chunk = row / unit;
-            match runs.last_mut() {
-                Some((chunks, run))
-                    if chunk <= chunks.end && (chunk + 1 - chunks.start) * unit <= step =>
-                {
-                    chunks.end = chunk + 1;
-                    run.push(row);
-                }
-                _ => runs.push((chunk..chunk + 1, vec![row])),
-            }
-        }
-        let pieces = runs.into_iter().map(|(chunks, run)| {
+        let sorted = order.iter().map(|i| rows.start + picked[*i] as u64);
+        let pieces = to_runs(sorted, unit, step).into_iter();
+        let pieces = pieces.map(|(chunks, run)| {
             let start = rows.start.max(chunks.start * unit);
             let end = rows.end.min(chunks.end * unit);
             let picked = run.iter().map(|x| to_usize(x - start)).collect();

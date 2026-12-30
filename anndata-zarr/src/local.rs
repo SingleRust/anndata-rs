@@ -1,3 +1,5 @@
+//! Local stores, in which files are replaced at once.
+
 use anndata::backend::{new_draft_name, sibling};
 use std::{
     fs::File,

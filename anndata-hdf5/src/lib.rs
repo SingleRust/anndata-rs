@@ -6,9 +6,11 @@ mod draft;
 mod driver;
 #[cfg(unix)]
 mod journal;
+mod read;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod state;
 mod text;
+mod write;
 
 use anndata::{
     backend::*,
@@ -18,8 +20,7 @@ use anndata::{
     },
 };
 
-use anyhow::{Context, Ok, Result, bail, ensure};
-use bytemuck::Pod;
+use anyhow::{Context, Ok, Result, bail};
 use hdf5::filters::BloscShuffle;
 use hdf5::types::IntSize::{U1, U2, U4, U8};
 use hdf5::{
@@ -29,20 +30,21 @@ use hdf5::{
     types::{FloatSize, TypeDescriptor, VarLenUnicode},
 };
 use itertools::Itertools;
-use ndarray::{Array, ArrayD, ArrayView, Axis, CowArray, Dimension, IxDyn, SliceInfo};
+use ndarray::{Array, ArrayD, ArrayView, CowArray, Dimension, IxDyn, SliceInfo};
 use std::collections::HashMap;
 use std::ops::{Deref, Range};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use compress::ChunkWriter;
 pub use draft::H5Draft;
+#[cfg(unix)]
+use read::read_row_ranges;
+use read::{read_numeric, selected_rows};
 use state::{DatasetState, FileState};
+use write::{write_array_impl, write_numeric};
 
 /// For what is around the data of new objects.
 const OBJECT_BYTES: u64 = 1 << 12;
-/// More is written in parts.
-const WRITE_BYTES: usize = 1 << 26;
 
 //-----------------------------------------------------------------------------
 // Type definitions
@@ -422,233 +424,6 @@ fn create_scalar_data<D: BackendData>(
         }
     }
     .map(|x| H5Dataset::created(x, state))
-}
-
-/// `rows` is set if the selection consists of whole rows.
-fn read_numeric<T: H5Type + bytemuck::Pod, D: Dimension>(
-    from: &H5Dataset,
-    rows: Option<Range<usize>>,
-    select: Selection,
-) -> Result<Array<T, D>> {
-    let dataset = &from.dataset;
-    #[cfg(unix)]
-    {
-        let direct = rows.and_then(|rows| {
-            if rows.len() == dataset.shape()[0] {
-                direct::read(dataset, &from.state)
-            } else {
-                direct::read_rows(dataset, &from.state, &[rows])
-            }
-        });
-        if let Some(arr) = direct.or_else(|| direct::read_large(dataset, select.clone())) {
-            return Ok(arr);
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = rows;
-    Ok(dataset.read_slice::<T, _, D>(select)?)
-}
-
-/// Read ranges of whole rows, one after the other. `None`: not possible, or few bytes.
-#[cfg(unix)]
-fn read_row_ranges(from: &H5Dataset, rows: &[Range<usize>]) -> Option<DynArray> {
-    macro_rules! read {
-        ($ty:ty) => {
-            direct::read_rows::<$ty, IxDyn>(&from.dataset, &from.state, rows).map(Into::into)
-        };
-    }
-    match from.dtype().ok()? {
-        ScalarType::I8 => read!(i8),
-        ScalarType::I16 => read!(i16),
-        ScalarType::I32 => read!(i32),
-        ScalarType::I64 => read!(i64),
-        ScalarType::U8 => read!(u8),
-        ScalarType::U16 => read!(u16),
-        ScalarType::U32 => read!(u32),
-        ScalarType::U64 => read!(u64),
-        ScalarType::F32 => read!(f32),
-        ScalarType::F64 => read!(f64),
-        ScalarType::Bool | ScalarType::String => None,
-    }
-}
-
-/// The selected rows, if consecutive and complete.
-fn selected_rows(bounds: &SelectInfoBounds, shape: &Shape) -> Option<Range<usize>> {
-    let (rows, rest) = bounds.as_ref().split_first()?;
-    let is_full = |(x, &n): (&SelectInfoElemBounds, &usize)| x.is_full(n);
-    match rows {
-        SelectInfoElemBounds::Slice(x)
-            if x.step == 1
-                && x.start <= x.end
-                && bounds.as_ref().len() == shape.ndim()
-                && rest.iter().zip(&shape.as_ref()[1..]).all(is_full) =>
-        {
-            Some(x.start..x.end)
-        }
-        _ => None,
-    }
-}
-
-/// Parts of up to [`WRITE_BYTES`]. `None`: write at once.
-fn split_rows<T>(
-    dataset: &H5Dataset,
-    bounds: &SelectInfoBounds,
-) -> Option<impl Iterator<Item = Range<usize>> + use<T>> {
-    let (rows, rest) = bounds.as_ref().split_first()?;
-    let SelectInfoElemBounds::Slice(rows) = rows else {
-        return None;
-    };
-    let row_bytes = size_of::<T>()
-        * rest
-            .iter()
-            .map(SelectInfoElemBounds::len)
-            .product::<usize>();
-    if rows.step != 1 || rows.end.saturating_sub(rows.start) * row_bytes <= WRITE_BYTES {
-        return None;
-    }
-    let chunk = dataset.dataset.chunk().map_or(1, |x| x[0]);
-    let step = (WRITE_BYTES / row_bytes).max(1).next_multiple_of(chunk);
-    let (start, end) = (rows.start, rows.end);
-    Some(
-        (start / step..end.div_ceil(step))
-            .map(move |i| (i * step).max(start)..((i + 1) * step).min(end)),
-    )
-}
-
-/// `more` counts bytes outside of the array.
-fn write_array_impl<T, S>(
-    container: &H5Dataset,
-    arr: &CowArray<'_, T, IxDyn>,
-    selection: &[S],
-    more: Option<fn(&T) -> usize>,
-) -> Result<()>
-where
-    T: H5Type + Clone,
-    S: AsRef<SelectInfoElem>,
-{
-    let bounds = SelectInfoBounds::new(&selection, &container.shape())?;
-    ensure!(
-        bounds
-            .iter()
-            .map(SelectInfoElemBounds::len)
-            .eq(arr.shape().iter().copied()),
-        "cannot write an array of shape {:?} to {} selected elements",
-        arr.shape(),
-        bounds.iter().map(SelectInfoElemBounds::len).join(" x ")
-    );
-    let Some(parts) = split_rows::<T>(container, &bounds) else {
-        return write_part(container, &arr.view(), selection, &bounds, more);
-    };
-    let mut selection: Vec<_> = selection.iter().map(|x| x.as_ref().clone()).collect();
-    let mut start = 0;
-    for rows in parts {
-        let end = start + rows.len();
-        selection[0] = rows.into();
-        let arr = arr.slice_axis(Axis(0), (start..end).into());
-        let bounds = SelectInfoBounds::new(&selection, &container.shape())?;
-        write_part(container, &arr, &selection, &bounds, more)?;
-        start = end;
-    }
-    Ok(())
-}
-
-fn write_part<T, S>(
-    container: &H5Dataset,
-    arr: &ArrayView<'_, T, IxDyn>,
-    selection: &[S],
-    bounds: &SelectInfoBounds,
-    more: Option<fn(&T) -> usize>,
-) -> Result<()>
-where
-    T: H5Type + Clone,
-    S: AsRef<SelectInfoElem>,
-{
-    // Small items can waste half of their space
-    let more = more.map_or(0, |f| arr.iter().map(|x| 2 * f(x) + 64).sum());
-    let bytes = written_bytes(&container.dataset, bounds, size_of::<T>()) + more as u64;
-    let state = &container.state;
-    state.file().reserve(&container.dataset, bytes)?;
-    let (select, _) = into_selection(selection, container.shape())?;
-    let _change = state.change();
-    container
-        .dataset
-        .write_slice(&arr.as_standard_layout(), select)?;
-    Ok(())
-}
-
-/// Compressed on all threads if possible.
-fn write_numeric<T, S>(
-    container: &H5Dataset,
-    arr: &CowArray<'_, T, IxDyn>,
-    selection: &[S],
-) -> Result<()>
-where
-    T: H5Type + Pod + Sync,
-    S: AsRef<SelectInfoElem>,
-{
-    let dataset = &container.dataset;
-    let shape = container.shape();
-    if let Some(writer) = ChunkWriter::new::<T>(dataset, arr.len() * size_of::<T>())
-        && let bounds = SelectInfoBounds::new(&selection, &shape)?
-        && let Some(rows) = selected_rows(&bounds, &shape)
-        && rows.len() == arr.len_of(Axis(0))
-        && arr.shape()[1..] == shape.as_ref()[1..]
-        && let whole = writer.whole_rows(&rows)
-        && !whole.is_empty()
-    {
-        let mut selection: Vec<_> = selection.iter().map(|x| x.as_ref().clone()).collect();
-        let get = |part: &Range<usize>| {
-            let part = part.start - rows.start..part.end - rows.start;
-            arr.slice_axis(Axis(0), part.into())
-        };
-        for part in [rows.start..whole.start, whole.end..rows.end] {
-            if !part.is_empty() {
-                let arr = get(&part).into();
-                selection[0] = part.into();
-                write_array_impl(container, &arr, &selection, None)?;
-            }
-        }
-        let state = &container.state;
-        for part in writer.parts(whole, size_of::<T>()) {
-            selection[0] = part.clone().into();
-            if !writer.is_new(&part) {
-                write_array_impl(container, &get(&part).into(), &selection, None)?;
-                continue;
-            }
-            let bounds = SelectInfoBounds::new(&selection, &shape)?;
-            let bytes = written_bytes(dataset, &bounds, size_of::<T>());
-            state.file().reserve(dataset, bytes)?;
-            let _change = state.change();
-            writer.write(&get(&part), part.start)?;
-        }
-        return Ok(());
-    }
-    write_array_impl(container, arr, selection, None)
-}
-
-/// The most that a write to these elements adds to the file.
-fn written_bytes(dataset: &Dataset, bounds: &SelectInfoBounds, item: usize) -> u64 {
-    let shape = dataset.shape();
-    let Some(chunk) = dataset.chunk() else {
-        return (shape.iter().product::<usize>() * item) as u64;
-    };
-    let n_chunks = |((x, &chunk), &n): ((&SelectInfoElemBounds, &usize), &usize)| match x {
-        _ if x.is_empty() => 0,
-        SelectInfoElemBounds::Slice(_) => {
-            let (a, b) = (x.index(0) / chunk, x.index(x.len() - 1) / chunk);
-            a.abs_diff(b) + 1
-        }
-        SelectInfoElemBounds::Index(x) => x.len().min(n.div_ceil(chunk)),
-    };
-    let n: usize = bounds
-        .iter()
-        .zip(&chunk)
-        .zip(&shape)
-        .map(n_chunks)
-        .product();
-    // Compression can add some, and each chunk is in an index
-    let bytes = chunk.iter().product::<usize>() * item;
-    (n * (bytes + bytes / 64 + 256)) as u64
 }
 
 impl DatasetOp<H5> for H5Dataset {

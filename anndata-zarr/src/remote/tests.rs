@@ -1,17 +1,27 @@
 mod stops;
 
 use super::*;
-use crate::{Zarr, ZarrStore};
-use anndata::{AnnData, AnnDataOp, ArrayData, ArrayElemOp, backend::AttributeOp};
-use futures::stream::BoxStream;
-use ndarray::{Array1, IxDyn};
+use crate::{Zarr, ZarrStore, select};
+use anndata::{
+    AnnData, AnnDataOp, ArrayData, ArrayElemOp,
+    backend::{AttributeOp, DatasetOp, GroupOp, Value},
+    data::SelectInfoElem,
+};
+use futures::{StreamExt, stream::BoxStream};
+use ndarray::{Array1, ArrayD, Ix1, IxDyn};
 use ndarray_rand::rand::{Rng, SeedableRng, rngs::StdRng};
 use object_store::{
-    CopyOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, PutMultipartOptions,
-    PutOptions, PutPayload, PutResult, memory::InMemory,
+    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, memory::InMemory,
 };
-use std::fmt::{Debug, Display, Formatter};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::{
+    fmt::{Debug, Display, Formatter},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
+};
+use zarrs_storage::{
+    ListableStorageTraits, ReadableStorageTraits, StorePrefix, WritableStorageTraits,
+    byte_range::ByteRange,
+};
 
 /// An object store in memory that logs its requests.
 #[derive(Default)]

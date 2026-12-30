@@ -3,7 +3,10 @@
 //!   it is outdated, so it is removed before a change.
 //! - New parts get the zarr version of the store. Python looks for only one.
 
-use super::{AUTO, ZarrStore, is_shuffled};
+use crate::{
+    ZarrStore,
+    create::{AUTO, is_shuffled},
+};
 use anndata::{backend::*, data::Shape};
 use anyhow::{Context, Result};
 use serde_json::json;

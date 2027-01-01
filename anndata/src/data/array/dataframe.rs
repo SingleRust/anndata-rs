@@ -592,7 +592,12 @@ pub(crate) fn activate_index<B: Backend>(
 
 fn index_len<B: Backend>(container: &DataContainer<B>, name: &str) -> Result<usize> {
     let (index, _) = DataContainer::<B>::open_values(container.as_group()?, name)?;
-    Ok(index.shape()[0])
+    let shape = index.shape();
+    ensure!(
+        shape.ndim() == 1,
+        "'{name}' is not a list of names: {shape}"
+    );
+    Ok(shape[0])
 }
 
 /// Whether [`write_column`] supports the type.

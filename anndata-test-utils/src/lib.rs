@@ -800,7 +800,8 @@ pub fn test_dataframe_index<B: Backend>() {
             .unwrap()
             .inner()
             .unwrap()
-            .index
+            .index()
+            .unwrap()
             .clone()
     }
 
@@ -1148,6 +1149,111 @@ pub fn test_index_column<B: Backend>() {
             let obsm: DataFrame = adata.obsm().unwrap().get_item("a").unwrap().unwrap();
             let uns: DataFrame = adata.uns().unwrap().get_item("a").unwrap().unwrap();
             assert_eq!((&obsm, &uns), (second, second));
+        }
+    });
+}
+
+fn to_names(names: &str) -> DataFrameIndex {
+    names.chars().map(String::from).collect()
+}
+
+/// `obs_names` are x, y and z, `var_names` are g and h.
+fn create_with_names<B: Backend>(path: &Path, x: &Array2<i32>) {
+    let adata = AnnData::<B>::new(path).unwrap();
+    adata.set_x(x).unwrap();
+    adata.set_obs(df!("a" => [1, 2, 3]).unwrap()).unwrap();
+    adata.set_obs_names(to_names("xyz")).unwrap();
+    adata.set_var_names(to_names("gh")).unwrap();
+    let table = df!("b" => [4, 5, 6]).unwrap();
+    adata.obsm().unwrap().add("table", table).unwrap();
+    adata.close().unwrap();
+}
+
+/// Names are read when needed, which can be after a change.
+#[allow(clippy::missing_panics_doc)]
+pub fn test_names_on_demand<B: Backend>() {
+    type Change<B> = fn(&AnnData<B>) -> anyhow::Result<()>;
+    // With the names of `obs` and `var` after it
+    let changes: [(Change<B>, &str, &str); 9] = [
+        (|_| Ok(()), "xyz", "gh"),
+        (|x| x.set_obs(df!("b" => ["1", "2", "3"])?), "xyz", "gh"),
+        // Names are stored under "index", so they have to move
+        (|x| x.set_obs(df!("index" => [1, 2, 3])?), "xyz", "gh"),
+        (|x| x.set_var(df!("index" => [1, 2])?), "xyz", "gh"),
+        (
+            |x| x.subset([vec![2, 0].into(), SelectInfoElem::full()]),
+            "zx",
+            "gh",
+        ),
+        (
+            |x| x.subset([SelectInfoElem::full(), vec![1].into()]),
+            "xyz",
+            "h",
+        ),
+        (|x| x.set_obs_names(to_names("uvw")), "uvw", "gh"),
+        (|x| x.set_var_names(to_names("kl")), "xyz", "kl"),
+        (AnnDataOp::del_obs, "", "gh"),
+    ];
+    with_tmp_dir(|dir| {
+        let path = dir.join("test");
+        let open = || AnnData::<B>::open(B::open_rw(&path).unwrap()).unwrap();
+        for ((change, obs, var), is_read) in changes.iter().cartesian_product([false, true]) {
+            create_with_names::<B>(&path, &array![[1, 2], [3, 4], [5, 6]]);
+            let adata = open();
+            if is_read {
+                assert_eq!(adata.obs_names().unwrap(), to_names("xyz"));
+                assert_eq!(adata.var_names().unwrap(), to_names("gh"));
+            }
+            change(&adata).unwrap();
+            for adata in [adata, open()] {
+                let found = [adata.obs_names(), adata.var_names()].map(|x| x.unwrap().into_vec());
+                assert_eq!(found, [obs, var].map(|x| to_names(x).into_vec()));
+                if let Some(name) = found[0].last() {
+                    let position = adata.obs_ix([name.as_str()]).unwrap();
+                    assert_eq!(position, [obs.len() - 1]);
+                }
+                adata.close().unwrap();
+            }
+        }
+    });
+}
+
+/// Names that cannot be read do not matter for the rest.
+#[allow(clippy::missing_panics_doc)]
+pub fn test_unreadable_names<B: Backend>() {
+    type Damage<B> = fn(&mut DataContainer<B>) -> anyhow::Result<()>;
+    let damages: [(Damage<B>, &str); 2] = [
+        (|x| x.new_attr("index_type", "bad"), "Unknown index type"),
+        (
+            |x| {
+                x.new_attr("index_type", "range")?;
+                x.new_attr("start", 0)?;
+                x.new_attr("end", 5)
+            },
+            "has 3 rows, but 5 names",
+        ),
+    ];
+    with_tmp_dir(|dir| {
+        let path = dir.join("test");
+        let x = array![[1, 2], [3, 4], [5, 6]];
+        for (damage, message) in damages {
+            create_with_names::<B>(&path, &x);
+            let store = B::open_rw(&path).unwrap();
+            let obs = store.open_group("obs").unwrap();
+            let mut names = DataContainer::<B>::open(&obs, "index").unwrap();
+            damage(&mut names).unwrap();
+            drop((names, obs));
+            store.close().unwrap();
+
+            let adata = AnnData::<B>::open(B::open(&path).unwrap()).unwrap();
+            assert_eq!(adata.n_obs().unwrap(), 3);
+            let found = adata.x().unwrap().read::<Array2<i32>>();
+            assert_eq!(found.unwrap().unwrap(), x);
+            assert_eq!(adata.read_obs().unwrap(), df!("a" => [1, 2, 3]).unwrap());
+            let error = adata.obs_names().unwrap_err().to_string();
+            assert!(error.contains(message), "{error}");
+            assert!(adata.obs_ix(["x"]).is_err());
+            adata.close().unwrap();
         }
     });
 }

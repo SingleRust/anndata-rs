@@ -389,6 +389,18 @@ fn test_failed_writes() {
 }
 
 #[test]
+fn test_names_on_demand() {
+    utils::test_names_on_demand::<H5>();
+    utils::test_names_on_demand::<Zarr>();
+}
+
+#[test]
+fn test_unreadable_names() {
+    utils::test_unreadable_names::<H5>();
+    utils::test_unreadable_names::<Zarr>();
+}
+
+#[test]
 fn test_index_column() {
     utils::test_index_column::<H5>();
     utils::test_index_column::<Zarr>();

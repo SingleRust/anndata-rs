@@ -24,7 +24,7 @@ use smallvec::SmallVec;
 use std::{
     collections::HashMap,
     ops::{Deref, DerefMut},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 /// Slot stores an optional object wrapped by Arc and Mutex.
@@ -138,7 +138,9 @@ pub struct InnerDataFrameElem<B: Backend> {
     element: Option<DataFrame>,
     container: DataContainer<B>,
     column_names: IndexSet<String>,
-    pub index: DataFrameIndex,
+    n_rows: usize,
+    /// Empty until needed: reading it takes most of the time to open a file with many rows.
+    index: OnceLock<DataFrameIndex>,
 }
 
 impl<B: Backend> InnerDataFrameElem<B> {
@@ -184,7 +186,8 @@ impl<B: Backend> InnerDataFrameElem<B> {
             element: None,
             container,
             column_names: column_names(df),
-            index,
+            n_rows: index.len(),
+            index: index.into(),
         })
     }
 }
@@ -201,7 +204,27 @@ impl<B: Backend> InnerDataFrameElem<B> {
     }
 
     pub fn height(&self) -> usize {
-        self.index.len()
+        self.n_rows
+    }
+
+    /// Get the names of the rows, reading them from the backend the first time.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the names cannot be read, or their number differs from that of the rows.
+    pub fn index(&self) -> Result<&DataFrameIndex> {
+        if let Some(index) = self.index.get() {
+            return Ok(index);
+        }
+        let index = DataFrameIndex::read(&self.container)?;
+        ensure!(
+            index.len() == self.n_rows,
+            "'{}' has {} rows, but {} names",
+            self.container.path().display(),
+            self.n_rows,
+            index.len()
+        );
+        Ok(self.index.get_or_init(|| index))
     }
 
     /// Get a column by name, reading the dataframe if needed.
@@ -289,7 +312,7 @@ impl<B: Backend> InnerDataFrameElem<B> {
     pub fn save(&mut self, data: DataFrame) -> Result<()> {
         let num_recs = data.height();
         ensure!(
-            num_recs == 0 || self.index.len() == num_recs,
+            num_recs == 0 || self.n_rows == num_recs,
             "cannot update dataframe as lengths differ"
         );
         if !self.add_columns(&data)? {
@@ -308,7 +331,7 @@ impl<B: Backend> InnerDataFrameElem<B> {
         data.check::<B>()?;
         let group = self.container.as_group()?;
         if !self.column_names.is_empty()
-            || self.index.len() != data.height()
+            || self.n_rows != data.height()
             || group.store()?.commits_by_renaming()
         {
             return Ok(false);
@@ -365,8 +388,8 @@ impl<B: Backend> InnerDataFrameElem<B> {
             self.element = None;
         }
         let index = match selection.first() {
-            Some(rows) => self.index.select(rows.as_ref())?,
-            None => self.index.clone(),
+            Some(rows) => self.index()?.select(rows.as_ref())?,
+            None => self.index()?.clone(),
         };
         let categories = self.categories(&data).only_used();
         let (group, name) = draft.replace(&self.container.path(), None)?;
@@ -393,7 +416,7 @@ impl<B: Backend> InnerDataFrameElem<B> {
     /// `data` is this data frame or a selection of it.
     pub fn encode_categories(&self, data: &DataFrame) -> Vec<(String, CategoricalArray)> {
         let categories = self.categories(data);
-        let categories = if data.height() == self.index.len() {
+        let categories = if data.height() == self.n_rows {
             categories
         } else {
             categories.only_used()
@@ -408,7 +431,8 @@ impl<B: Backend> InnerDataFrameElem<B> {
 
     pub(crate) fn finish_subset(&mut self, (data, index): (DataFrame, DataFrameIndex)) {
         self.column_names = column_names(&data);
-        self.index = index;
+        self.n_rows = index.len();
+        self.index = index.into();
         self.element = self.element.is_some().then_some(data);
     }
 
@@ -419,7 +443,7 @@ impl<B: Backend> InnerDataFrameElem<B> {
         index: &DataFrameIndex,
     ) -> Result<String> {
         ensure!(
-            self.index.len() == index.len(),
+            self.n_rows == index.len(),
             "cannot change the index as the lengths differ"
         );
         index.stage(draft, &self.container)
@@ -427,7 +451,7 @@ impl<B: Backend> InnerDataFrameElem<B> {
 
     /// After `index` was written as `name`.
     pub(crate) fn use_index(&mut self, index: DataFrameIndex, name: &str) -> Result<()> {
-        self.index = index;
+        self.index = index.into();
         activate_index(&mut self.container, name)
     }
 
@@ -459,7 +483,7 @@ impl<B: Backend> TryFrom<DataContainer<B>> for DataFrameElem<B> {
         match container.encoding_type()? {
             DataType::DataFrame => {
                 //let grp = container.as_group()?;
-                let index = DataFrameIndex::read(&container)?;
+                let n_rows = DataFrame::get_shape(&container)?[0];
                 let column_names = container
                     .get_attr::<Vec<String>>("column-order")?
                     .into_iter()
@@ -468,7 +492,8 @@ impl<B: Backend> TryFrom<DataContainer<B>> for DataFrameElem<B> {
                     element: None,
                     container,
                     column_names,
-                    index,
+                    n_rows,
+                    index: OnceLock::new(),
                 };
                 Ok(Slot::new(df))
             }

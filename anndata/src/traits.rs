@@ -740,19 +740,17 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
     }
 
     fn obs_names(&self) -> Result<DataFrameIndex> {
-        Ok(self
-            .obs
+        self.obs
             .lock()
             .as_ref()
-            .map_or(DataFrameIndex::empty(), |obs| obs.index.clone()))
+            .map_or(Ok(DataFrameIndex::empty()), |obs| obs.index().cloned())
     }
 
     fn var_names(&self) -> Result<DataFrameIndex> {
-        Ok(self
-            .var
+        self.var
             .lock()
             .as_ref()
-            .map_or(DataFrameIndex::empty(), |var| var.index.clone()))
+            .map_or(Ok(DataFrameIndex::empty()), |var| var.index().cloned())
     }
 
     fn set_obs_names(&self, index: DataFrameIndex) -> Result<()> {
@@ -783,11 +781,11 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
 
     fn obs_ix<'a, I: IntoIterator<Item = &'a str>>(&self, names: I) -> Result<Vec<usize>> {
         let inner = self.obs.inner()?;
+        let index = inner.index()?;
         names
             .into_iter()
             .map(|i| {
-                inner
-                    .index
+                index
                     .get_index(i)
                     .context(format!("'{i}' does not exist in obs_names"))
             })
@@ -796,11 +794,11 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
 
     fn var_ix<'a, I: IntoIterator<Item = &'a str>>(&self, names: I) -> Result<Vec<usize>> {
         let inner = self.var.inner()?;
+        let index = inner.index()?;
         names
             .into_iter()
             .map(|i| {
-                inner
-                    .index
+                index
                     .get_index(i)
                     .context(format!("'{i}' does not exist in obs_names"))
             })

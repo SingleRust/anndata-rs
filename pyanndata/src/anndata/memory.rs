@@ -1,24 +1,87 @@
 use crate::data::{
     PyArrayData, PyData, isinstance_of_arr, isinstance_of_csc, isinstance_of_csr,
-    isinstance_of_polars, isinstance_of_pyanndata,
+    isinstance_of_pyanndata, stack,
 };
 
 use anndata::backend::{DataType, ScalarType};
+use anndata::concat::Field;
 use anndata::data::{
-    ArrayChunk, ArrayConvert, DataFrameIndex, ReadableArray, SelectInfoElem, Shape, Stackable,
+    ArrayChunk, ArrayConvert, CategoricalArray, DataFrameIndex, ReadableArray, SelectInfoElem,
+    SelectInfoElemBounds, Shape, Stackable, Table,
 };
 use anndata::{self, ArrayElemOp, ElemCollectionOp, ElemOp, Selectable};
-use anndata::{AnnDataOp, ArrayData, AxisArraysOp, Backend, Data, HasShape};
+use anndata::{AnnDataOp, ArrayData, AxisArraysOp, Backend, Data, DataFrameElem, HasShape};
 use anyhow::{Result, bail};
+use numpy::IntoPyArray;
 use polars::prelude::DataFrame;
 use pyo3::exceptions::{PyKeyError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::IntoPyDict;
-use pyo3_polars::PyDataFrame;
-use std::collections::HashSet;
+use pyo3::types::{IntoPyDict, PyDict};
+use pyo3_polars::{PyDataFrame, PySeries};
+use std::collections::{HashMap, HashSet};
 
-use super::{copy_axis_arrays, copy_uns};
 use std::ops::Deref;
+
+/// A pandas data frame. `DataFrame.to_pandas` uses the thread pool of polars and hangs in forked
+/// processes. It also has no way to say what the categories are, and turns integers with missing
+/// values into floats.
+fn to_pandas(
+    py: Python<'_>,
+    mut data: DataFrame,
+    categories: Vec<(String, CategoricalArray)>,
+) -> Result<Bound<'_, PyAny>> {
+    let (pandas, pyarrow) = (py.import("pandas")?, py.import("pyarrow")?);
+    let mut categories: HashMap<_, _> = categories.into_iter().collect();
+    data.rechunk_mut();
+    let plain = PyDict::new(py);
+    let mut others = Vec::new();
+    for (i, column) in data.columns().iter().enumerate() {
+        let name = column.name().as_str();
+        if let Some(x) = categories.remove(name) {
+            let codes = x.codes.map(|x| x.map_or(-1, i64::from));
+            let options = PyDict::new(py);
+            options.set_item("categories", x.categories.to_vec())?;
+            options.set_item("ordered", x.ordered)?;
+            let values = pandas.getattr("Categorical")?.call_method(
+                "from_codes",
+                (codes.into_pyarray(py),),
+                Some(&options),
+            )?;
+            others.push((i, name, values));
+            continue;
+        }
+        let ty = column.dtype();
+        let is_whole = ty.is_integer() || ty.is_bool();
+        let has_missing = is_whole && column.null_count() > 0;
+        let series = PySeries(column.as_materialized_series().clone()).into_pyobject(py)?;
+        let values = series.call_method0("to_arrow")?;
+        if has_missing {
+            let name_in_pandas = format!("{}Dtype", series.getattr("dtype")?.str()?);
+            let types = PyDict::new(py);
+            types.set_item(
+                values.getattr("type")?,
+                pandas.getattr(name_in_pandas)?.call0()?,
+            )?;
+            let options = [("types_mapper", types.getattr("get")?)].into_py_dict(py)?;
+            let values = values.call_method("to_pandas", (), Some(&options))?;
+            others.push((i, name, values));
+        } else {
+            plain.set_item(name, values)?;
+        }
+    }
+    let table = if plain.is_empty() {
+        pandas.call_method0("DataFrame")?
+    } else {
+        let options = [("date_as_object", false)].into_py_dict(py)?;
+        pyarrow
+            .call_method1("table", (plain,))?
+            .call_method("to_pandas", (), Some(&options))?
+    };
+    for (i, name, values) in others {
+        table.call_method1("insert", (i, name, values))?;
+    }
+    Ok(table)
+}
 
 pub struct PyAnnData<'py>(Bound<'py, PyAny>);
 
@@ -75,48 +138,193 @@ impl<'py> PyAnnData<'py> {
         partial: Option<HashSet<String>>,
     ) -> Result<Self> {
         let partial = partial.unwrap_or_default();
+        Self::copy_from(py, inner, inner, None, |field| {
+            partial.is_empty() || partial.contains(field)
+        })
+    }
+
+    /// Put the arrays of `parts` below each other, without a copy in Rust. `false` if that is not possible.
+    pub(crate) fn stack(&self, parts: &[Self], field: Field<'_>) -> Result<bool> {
+        let arrays = parts.iter().map(|x| match field {
+            Field::X => x.getattr("X"),
+            Field::Layer(key) => x.getattr("layers")?.get_item(key),
+            Field::Obsm(key) => x.getattr("obsm")?.get_item(key),
+        });
+        let Some(array) = stack(&arrays.collect::<PyResult<Vec<_>>>()?)? else {
+            return Ok(false);
+        };
+        let shape: Vec<usize> = array.getattr("shape")?.extract()?;
+        self.set_n_obs(shape[0])?;
+        match field {
+            Field::X => {
+                self.set_n_vars(shape[1])?;
+                self.setattr("X", array)?;
+            }
+            Field::Layer(key) => {
+                self.set_n_vars(shape[1])?;
+                self.getattr("layers")?.set_item(key, array)?;
+            }
+            Field::Obsm(key) => self.getattr("obsm")?.set_item(key, array)?,
+        }
+        Ok(true)
+    }
+
+    /// Call while there are no rows yet: `names` of `obs` or `var`.
+    fn set_first_names(&self, table: &str, names: Vec<String>) -> Result<()> {
+        // Before 0.10, the number is kept besides the names
+        let number = format!("_n_{table}{}", if table == "var" { "s" } else { "" });
+        if self.hasattr(&number)? {
+            self.setattr(&number, names.len())?;
+        }
+        self.getattr(table)?.setattr("index", names)?;
+        Ok(())
+    }
+
+    /// Set `obs` or `var`, and keep its index.
+    fn set_table(
+        &self,
+        name: &str,
+        data: DataFrame,
+        categories: Vec<(String, CategoricalArray)>,
+    ) -> Result<()> {
+        let is_empty = data.height() == 0 || data.width() == 0;
+        let index = self.getattr(name)?.getattr("index")?;
+        let table = to_pandas(self.py(), data, categories)?;
+        let set = if is_empty { "reindex" } else { "set_index" };
+        self.setattr(name, table.call_method1(set, (index,))?)?;
+        Ok(())
+    }
+
+    /// The data frame is already there, but without row names and categories.
+    fn set_table_in_uns(&self, path: &[String], table: Table) -> Result<()> {
+        let Some((name, parents)) = path.split_last() else {
+            return Ok(());
+        };
+        let mut parent = self.getattr("uns")?;
+        for x in parents {
+            parent = parent.get_item(x)?;
+        }
+        let categories = table.encode_categories();
+        let index = PyArrayData::from(ArrayData::Array(table.index));
+        let table = to_pandas(self.py(), table.data, categories)?;
+        table.setattr("index", index)?;
+        parent.set_item(name, table)?;
+        Ok(())
+    }
+
+    /// Copy the fields that `wants` accepts, all of them or the selected rows and columns.
+    /// `tables` has `obs` and `var` of `from`.
+    pub(crate) fn copy_from<A: AnnDataOp, B: Backend>(
+        py: Python<'py>,
+        from: &A,
+        tables: &anndata::AnnData<B>,
+        select: Option<&[SelectInfoElem]>,
+        wants: impl Fn(&str) -> bool,
+    ) -> Result<Self> {
         let adata = PyAnnData::new(py)?;
-        adata.set_n_obs(inner.n_obs()?)?;
-        adata.set_n_vars(inner.n_vars()?)?;
+        let (rows, cols) = select.map_or((None, None), |x| (Some(&x[0]), Some(&x[1])));
+        let len = |n: usize, select: Option<&SelectInfoElem>| match select {
+            Some(x) => Ok(SelectInfoElemBounds::new(x, n)?.len()),
+            None => anyhow::Ok(n),
+        };
+        adata.set_n_obs(len(from.n_obs()?, rows)?)?;
+        adata.set_n_vars(len(from.n_vars()?, cols)?)?;
 
-        if (partial.is_empty() || partial.contains("X"))
-            && let Some(x) = inner.x()?.read::<ArrayData>()?
-        {
-            adata.set_x(x)?;
+        if wants("X") {
+            let x = match select {
+                Some(x) => from.x()?.slice::<ArrayData, _>(x)?,
+                None => from.x()?.read::<ArrayData>()?,
+            };
+            x.map_or(Ok(()), |x| adata.set_x(x))?;
         }
-
-        if partial.is_empty() || partial.contains("obs") {
-            adata.set_obs_names(inner.obs_names()?)?;
-            adata.set_obs(inner.read_obs()?)?;
+        // Without names, there is no table
+        let names = from.obs_names()?;
+        if wants("obs") && !names.is_empty() {
+            let (names, obs) = select_table(names, from.read_obs()?, rows)?;
+            let categories = encode_categories(tables.get_obs(), &obs);
+            adata.set_obs_names(names)?;
+            adata.set_table("obs", obs, categories)?;
         }
-
-        if partial.is_empty() || partial.contains("var") {
-            adata.set_var_names(inner.var_names()?)?;
-            adata.set_var(inner.read_var()?)?;
+        let names = from.var_names()?;
+        if wants("var") && !names.is_empty() {
+            let (names, var) = select_table(names, from.read_var()?, cols)?;
+            let categories = encode_categories(tables.get_var(), &var);
+            adata.set_var_names(names)?;
+            adata.set_table("var", var, categories)?;
         }
-
-        let wants = |field: &str| partial.is_empty() || partial.contains(field);
         if wants("uns") {
-            copy_uns(inner.uns()?, adata.uns()?)?;
+            for item in from.uns()?.iter_item::<Data>()? {
+                let (key, data) = item?;
+                adata.uns()?.add(&key, data)?;
+            }
+            for (path, table) in tables.uns()?.tables()? {
+                adata.set_table_in_uns(&path, table)?;
+            }
         }
         if wants("obsm") {
-            copy_axis_arrays(inner.obsm()?, adata.obsm()?, [None, None])?;
+            copy_axis_arrays(&from.obsm()?, &adata.obsm()?, [rows, None])?;
         }
         if wants("obsp") {
-            copy_axis_arrays(inner.obsp()?, adata.obsp()?, [None, None])?;
+            copy_axis_arrays(&from.obsp()?, &adata.obsp()?, [rows, rows])?;
         }
         if wants("varm") {
-            copy_axis_arrays(inner.varm()?, adata.varm()?, [None, None])?;
+            copy_axis_arrays(&from.varm()?, &adata.varm()?, [cols, None])?;
         }
         if wants("varp") {
-            copy_axis_arrays(inner.varp()?, adata.varp()?, [None, None])?;
+            copy_axis_arrays(&from.varp()?, &adata.varp()?, [cols, cols])?;
         }
         if wants("layers") {
-            copy_axis_arrays(inner.layers()?, adata.layers()?, [None, None])?;
+            copy_axis_arrays(&from.layers()?, &adata.layers()?, [rows, cols])?;
         }
-
         Ok(adata)
     }
+}
+
+fn encode_categories<B: Backend>(
+    table: &DataFrameElem<B>,
+    data: &DataFrame,
+) -> Vec<(String, CategoricalArray)> {
+    let table = table.inner();
+    table.map_or(vec![], |x| x.encode_categories(data))
+}
+
+fn select_table(
+    names: DataFrameIndex,
+    table: DataFrame,
+    select: Option<&SelectInfoElem>,
+) -> Result<(DataFrameIndex, DataFrame)> {
+    Ok(match select {
+        Some(x) => (names.select(x)?, table.select_axis(0, x)?),
+        None => (names, table),
+    })
+}
+
+/// Copy all arrays, with `select[i]` of axis `i` if it is given.
+fn copy_axis_arrays(
+    from: &impl AxisArraysOp,
+    to: &impl AxisArraysOp,
+    select: [Option<&SelectInfoElem>; 2],
+) -> Result<()> {
+    for (key, elem) in from.elems()? {
+        let data = if select.iter().all(Option::is_none) {
+            elem.read::<ArrayData>()?
+        } else {
+            let Some(shape) = elem.shape() else {
+                continue;
+            };
+            let mut full = vec![SelectInfoElem::full(); shape.ndim()];
+            for (axis, s) in full.iter_mut().zip(select) {
+                if let Some(s) = s {
+                    *axis = s.clone();
+                }
+            }
+            elem.slice::<ArrayData, _>(full)?
+        };
+        if let Some(data) = data {
+            to.add(&key, data)?;
+        }
+    }
+    Ok(())
 }
 
 impl<'py> AnnDataOp for PyAnnData<'py> {
@@ -173,13 +381,7 @@ impl<'py> AnnDataOp for PyAnnData<'py> {
         if n == n_obs {
             Ok(())
         } else if n == 0 {
-            if self.0.hasattr("_n_obs")? {
-                self.0.setattr("_n_obs", n_obs)?;
-            } else {
-                let index = (0..n_obs).map(|x| x.to_string()).collect::<Vec<_>>();
-                self.0.getattr("obs")?.setattr("index", index)?;
-            }
-            Ok(())
+            self.set_first_names("obs", (0..n_obs).map(|x| x.to_string()).collect())
         } else {
             bail!("cannot set n_obs unless n_obs == 0")
         }
@@ -190,13 +392,7 @@ impl<'py> AnnDataOp for PyAnnData<'py> {
         if n == n_vars {
             Ok(())
         } else if n == 0 {
-            if self.0.hasattr("_n_vars")? {
-                self.0.setattr("_n_vars", n_vars)?;
-            } else {
-                let index = (0..n_vars).map(|x| x.to_string()).collect::<Vec<_>>();
-                self.0.getattr("var")?.setattr("index", index)?;
-            }
-            Ok(())
+            self.set_first_names("var", (0..n_vars).map(|x| x.to_string()).collect())
         } else {
             bail!("cannot set n_vars unless n_vars == 0")
         }
@@ -206,6 +402,7 @@ impl<'py> AnnDataOp for PyAnnData<'py> {
         Ok(self
             .0
             .getattr("obs_names")?
+            .call_method0("tolist")?
             .extract::<Vec<String>>()?
             .into())
     }
@@ -213,11 +410,16 @@ impl<'py> AnnDataOp for PyAnnData<'py> {
         Ok(self
             .0
             .getattr("var_names")?
+            .call_method0("tolist")?
             .extract::<Vec<String>>()?
             .into())
     }
 
     fn set_obs_names(&self, index: DataFrameIndex) -> Result<()> {
+        if self.n_obs()? == 0 {
+            return self.set_first_names("obs", index.into_vec());
+        }
+        self.set_n_obs(index.len())?;
         if self.getattr("obs")?.getattr("empty")?.is_truthy()? {
             let py = self.py();
             let df = py.import("pandas")?.call_method(
@@ -232,6 +434,10 @@ impl<'py> AnnDataOp for PyAnnData<'py> {
         Ok(())
     }
     fn set_var_names(&self, index: DataFrameIndex) -> Result<()> {
+        if self.n_vars()? == 0 {
+            return self.set_first_names("var", index.into_vec());
+        }
+        self.set_n_vars(index.len())?;
         if self.getattr("var")?.getattr("empty")?.is_truthy()? {
             let py = self.py();
             let df = py.import("pandas")?.call_method(
@@ -271,39 +477,11 @@ impl<'py> AnnDataOp for PyAnnData<'py> {
     }
 
     fn set_obs(&self, obs: DataFrame) -> Result<()> {
-        let py = self.py();
-        let is_empty = obs.height() == 0 || obs.width() == 0;
-        let index = self.getattr("obs")?.getattr("index")?;
-        let mut df = PyDataFrame(obs)
-            .into_pyobject(py)?
-            .call_method0("to_pandas")?;
-
-        if is_empty {
-            df = df.call_method1("reindex", (index,))?;
-        } else {
-            df = df.call_method1("set_index", (index,))?;
-        }
-
-        self.setattr("obs", df)?;
-        Ok(())
+        self.set_table("obs", obs, vec![])
     }
 
     fn set_var(&self, var: DataFrame) -> Result<()> {
-        let py = self.py();
-        let is_empty = var.height() == 0 || var.width() == 0;
-        let index = self.getattr("var")?.getattr("index")?;
-        let mut df = PyDataFrame(var)
-            .into_pyobject(py)?
-            .call_method0("to_pandas")?;
-
-        if is_empty {
-            df = df.call_method1("reindex", (index,))?;
-        } else {
-            df = df.call_method1("set_index", (index,))?;
-        }
-
-        self.setattr("var", df)?;
-        Ok(())
+        self.set_table("var", var, vec![])
     }
 
     fn del_obs(&self) -> Result<()> {
@@ -455,9 +633,11 @@ where
 
 /// Snapshot of the items of a Python mapping.
 fn mapping_items<'py>(mapping: &Bound<'py, PyAny>) -> Result<Vec<(String, Bound<'py, PyAny>)>> {
+    // `layers[None]` is `X` since anndata 0.13
     let keys: Vec<String> = mapping
         .call_method0("keys")?
         .try_iter()?
+        .filter(|k| !k.as_ref().is_ok_and(PyAnyMethods::is_none))
         .map(|k| k?.extract())
         .collect::<PyResult<_>>()?;
     keys.into_iter()
@@ -507,11 +687,9 @@ impl<'py> ElemCollectionOp for ElemCollection<'py> {
 
     fn add<D: Into<Data>>(&self, key: &str, data: D) -> Result<()> {
         let py = self.0.py();
-        let d = PyData::from(data.into()).into_pyobject(py)?.into_any();
-        let new_d = if isinstance_of_polars(&d)? {
-            d.call_method0("to_pandas")?
-        } else {
-            d
+        let new_d = match data.into() {
+            Data::ArrayData(ArrayData::DataFrame(x)) => to_pandas(py, x, vec![])?,
+            x => PyData::from(x).into_pyobject(py)?,
         };
         self.0.call_method1("__setitem__", (key, new_d))?;
         Ok(())
@@ -554,11 +732,18 @@ impl<'py> AxisArraysOp for AxisArrays<'py> {
             self.adata.set_n_obs(shape[0])?;
             self.adata.set_n_vars(shape[1])?;
         }
-        let d = PyArrayData::from(data).into_pyobject(py)?.into_any();
-        let new_d = if isinstance_of_polars(&d)? {
-            d.call_method0("to_pandas")?
+        let new_d = if let ArrayData::DataFrame(x) = data {
+            let df = to_pandas(py, x, vec![])?;
+            // Python requires matching row names
+            let names = if self.axis == 1 {
+                "var_names"
+            } else {
+                "obs_names"
+            };
+            df.setattr("index", self.adata.getattr(names)?)?;
+            df
         } else {
-            d
+            PyArrayData::from(data).into_pyobject(py)?
         };
         self.arrays.call_method1("__setitem__", (key, new_d))?;
         Ok(())

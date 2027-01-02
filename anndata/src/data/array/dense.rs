@@ -158,6 +158,8 @@ impl<T: BackendData, D: Dimension> WritableArray for ArrayView<'_, T, D> {}
 pub struct CategoricalArray {
     pub codes: ArrayD<Option<u32>>,
     pub categories: Array1<String>,
+    /// Whether the order of the categories has a meaning.
+    pub ordered: bool,
 }
 
 impl TryInto<Series> for CategoricalArray {
@@ -205,6 +207,7 @@ impl<'a> FromIterator<Option<&'a str>> for CategoricalArray {
         CategoricalArray {
             codes: codes.into_dyn(),
             categories: categories.into_iter().map(|x| x.0).collect(),
+            ordered: false,
         }
     }
 }
@@ -212,7 +215,7 @@ impl<'a> FromIterator<Option<&'a str>> for CategoricalArray {
 impl Element for CategoricalArray {
     fn metadata(&self) -> MetaData {
         let mut metadata = HashMap::new();
-        metadata.insert("ordered".to_string(), false.into());
+        metadata.insert("ordered".to_string(), self.ordered.into());
         MetaData::new("categorical", "0.2.0", Some(metadata))
     }
 
@@ -248,7 +251,8 @@ impl HasShape for CategoricalArray {
 impl Indexable for CategoricalArray {
     fn get(&self, index: &[usize]) -> Option<DynScalar> {
         let code = *self.codes.get(index)?;
-        Some(self.categories[code? as usize].clone().into())
+        let category = ndarray::ArrayRef::get(&self.categories, code? as usize)?;
+        Some(category.clone().into())
     }
 }
 
@@ -257,6 +261,7 @@ impl Selectable for CategoricalArray {
         CategoricalArray {
             codes: Selectable::select(&self.codes, info),
             categories: self.categories.clone(),
+            ordered: self.ordered,
         }
     }
 }
@@ -264,11 +269,15 @@ impl Selectable for CategoricalArray {
 impl WritableArray for CategoricalArray {}
 
 impl CategoricalArray {
-    /// Read `categories` from `group` and pair them with already-read `codes` (negative = missing).
-    fn read_with_codes<B: Backend>(group: &impl GroupOp<B>, codes: &ArrayD<i32>) -> Result<Self> {
+    /// Pair already-read `codes` (negative = missing) with their categories.
+    fn read_with_codes<B: Backend>(group: &B::Group, codes: &ArrayD<i32>) -> Result<Self> {
         let codes = codes.mapv(|x| u32::try_from(x).ok());
-        let categories = group.open_dataset("categories")?.read_array()?;
-        Ok(CategoricalArray { codes, categories })
+        let (categories, _) = DataContainer::<B>::open_values(group, "categories")?;
+        Ok(CategoricalArray {
+            codes,
+            categories: categories.read_array()?,
+            ordered: group.get_attr("ordered").unwrap_or(false),
+        })
     }
 }
 
@@ -276,7 +285,7 @@ impl Readable for CategoricalArray {
     fn read<B: Backend>(container: &DataContainer<B>) -> Result<Self> {
         let group = container.as_group()?;
         let codes = group.open_dataset("codes")?.read_array_cast()?;
-        Self::read_with_codes(group, &codes)
+        Self::read_with_codes::<B>(group, &codes)
     }
 }
 
@@ -294,7 +303,7 @@ impl ReadableArray for CategoricalArray {
     {
         let group = container.as_group()?;
         let codes = group.open_dataset("codes")?.read_array_slice(info)?;
-        Self::read_with_codes(group, &codes)
+        Self::read_with_codes::<B>(group, &codes)
     }
 }
 

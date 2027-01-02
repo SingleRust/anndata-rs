@@ -11,7 +11,7 @@ from scipy.sparse import csr_matrix, random, vstack
 
 from anndata_rs import AnnData, AnnDataSet
 
-BACKENDS = ["hdf5"]
+BACKENDS = ["hdf5", "zarr"]
 
 
 def h5ad(dir=Path("./")):

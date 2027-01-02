@@ -12,12 +12,12 @@ use crate::data::utils::to_usize;
 use crate::{
     HasShape, Readable, ReadableArray, Selectable, Writable, WritableArray,
     backend::{
-        AttributeOp, Backend, BackendData, DataType, DatasetOp, GroupOp, block_ranges,
-        cast_block_rows, get_default_write_config,
+        AttributeOp, Backend, BackendData, DataContainer, DataType, DatasetOp, GroupOp,
+        advise_huge_pages, block_ranges, cast_block_rows, get_default_write_config, run_isolated,
     },
     data::{
-        Element, MetaData, SelectInfo, SelectInfoBounds, SelectInfoElem, SelectInfoElemBounds,
-        Shape, Stackable,
+        ArrayData, CsrNonCanonical, Element, MetaData, SelectInfo, SelectInfoBounds,
+        SelectInfoElem, SelectInfoElemBounds, Shape, Stackable,
     },
 };
 
@@ -52,72 +52,183 @@ pub(super) fn read_indices_slice<
         .0)
 }
 
-fn try_new_checked_parallel<N, T: SpIndex>(
+/// Same for ranges, one after the other.
+fn read_indices_ranges<
+    B: Backend,
+    D: DatasetOp<B> + Sync,
+    T: BackendData + SpIndex + num::FromPrimitive,
+>(
+    dataset: &D,
+    ranges: &[Range<usize>],
+) -> anyhow::Result<Vec<T>> {
+    let dtype = dataset.dtype()?;
+    ensure!(
+        dtype.is_integer(),
+        "Unsupported index type {dtype}, expected integers"
+    );
+    dataset.read_ranges_cast(ranges)
+}
+
+/// Smaller matrices are checked on the calling thread.
+const MIN_PARALLEL_NNZ: usize = 128 * 1024;
+
+struct CompressedParts<N, T> {
     storage: CompressedStorage,
     shape: (usize, usize),
     indptr: Vec<u64>,
     indices: Vec<T>,
     data: Vec<N>,
-) -> anyhow::Result<CsMatI<N, T, u64>> {
-    let (inner, outer) = match storage {
-        CompressedStorage::CSR => (shape.1, shape.0),
-        CompressedStorage::CSC => (shape.0, shape.1),
-    };
+}
 
-    if data.len() != indices.len() {
-        bail!("data and indices have different sizes");
-    }
-    let expected_indptr_len = outer
-        .checked_add(1)
-        .ok_or_else(|| anyhow::anyhow!("sparse matrix outer dimension is too large"))?;
-    if indptr.len() != expected_indptr_len {
-        bail!("indptr length does not match sparse matrix shape");
-    }
-    if T::try_from_usize(inner).is_none() {
-        bail!("index type is not large enough for this matrix");
+impl<N, T: SpIndex> CompressedParts<N, T> {
+    /// Lengths of the minor and major axis.
+    fn dims(&self) -> (usize, usize) {
+        match self.storage {
+            CompressedStorage::CSR => (self.shape.1, self.shape.0),
+            CompressedStorage::CSC => (self.shape.0, self.shape.1),
+        }
     }
 
-    let max_indptr = u64::try_from(usize::MAX / 2).unwrap_or(u64::MAX);
-    if indptr.is_empty() || indptr.iter().any(|&x| x > max_indptr) {
-        bail!("indptr contains values out of range for this platform");
-    }
-    if !indptr.windows(2).all(|x| x[0] <= x[1]) {
-        bail!("indptr values are not sorted");
-    }
+    /// Check everything but the indices.
+    fn check_offsets(&self) -> anyhow::Result<()> {
+        let (_, outer) = self.dims();
+        let (indptr, indices) = (&self.indptr, &self.indices);
 
-    // Like scipy: `read_select` treats indptr values as absolute positions in data.
-    if indptr[0] != 0 {
-        bail!("indptr must start at 0");
-    }
-    let nnz = indptr[indptr.len() - 1];
-    if to_usize(nnz) != indices.len() {
-        bail!("indices length and indptr nnz do not match");
-    }
-
-    indptr.par_windows(2).try_for_each(|range| {
-        let (start, end) = (to_usize(range[0]), to_usize(range[1]));
-        let mut prev = None;
-        for &idx in &indices[start..end] {
-            let idx_usize = idx
-                .try_index()
-                .ok_or_else(|| anyhow::anyhow!("index value out of range"))?;
-            if idx_usize >= inner {
-                bail!("index value is larger than sparse matrix inner dimension");
-            }
-            if let Some(prev) = prev
-                && idx <= prev
-            {
-                bail!("sparse matrix indices are not sorted");
-            }
-            prev = Some(idx);
+        if self.data.len() != indices.len() {
+            bail!("data and indices have different sizes");
+        }
+        let expected_indptr_len = outer
+            .checked_add(1)
+            .context("sparse matrix outer dimension is too large")?;
+        if indptr.len() != expected_indptr_len {
+            bail!("indptr length does not match sparse matrix shape");
+        }
+        // Like scipy: `read_select` treats indptr values as absolute positions in data.
+        if indptr[0] != 0 {
+            bail!("indptr must start at 0");
+        }
+        if !indptr.windows(2).all(|x| x[0] <= x[1]) {
+            bail!("indptr values are not sorted");
+        }
+        if usize::try_from(indptr[indptr.len() - 1]) != Ok(indices.len()) {
+            bail!("indices length and indptr nnz do not match");
         }
         Ok(())
-    })?;
+    }
 
-    // SAFETY: all invariants checked above mirror sprs' compressed structure
-    // validation: matching data/index lengths, valid indptr length and monotonicity,
-    // representable indices, in-bounds strictly sorted inner indices per outer slice.
-    Ok(unsafe { CsMatI::new_unchecked(storage, shape, indptr, indices, data) })
+    /// Check everything `sprs` relies on.
+    #[expect(clippy::needless_bitwise_bool, reason = "vectorised")]
+    fn check(&self) -> anyhow::Result<()> {
+        self.check_offsets()?;
+        let (inner, _) = self.dims();
+        let (indptr, indices) = (&self.indptr, &self.indices);
+        if T::try_from_usize(inner).is_none() {
+            bail!("index type is not large enough for this matrix");
+        }
+
+        let check_run = |range: &[u64]| {
+            let run = &indices[to_usize(range[0])..to_usize(range[1])];
+            let (Some(first), Some(last)) = (run.first(), run.last()) else {
+                return Ok(());
+            };
+            // No early exit, so that it is vectorised.
+            let sorted = run
+                .iter()
+                .zip(&run[1..])
+                .fold(true, |ok, (a, b)| ok & (a < b));
+            if !sorted {
+                bail!("sparse matrix indices are not sorted");
+            }
+            // Sorted, so the ends are enough.
+            let in_range = |x: &T| x.try_index().is_some_and(|x| x < inner);
+            if !in_range(first) || !in_range(last) {
+                bail!("index value is out of range for the sparse matrix inner dimension");
+            }
+            Ok(())
+        };
+        if indices.len() < MIN_PARALLEL_NNZ {
+            indptr.windows(2).try_for_each(check_run)
+        } else {
+            run_isolated(|| indptr.par_windows(2).try_for_each(check_run))
+        }
+    }
+
+    /// Validate and convert. Returns the arrays if not canonical.
+    fn try_into_matrix(self) -> Result<CsMatI<N, T, u64>, (Self, anyhow::Error)> {
+        if let Err(err) = self.check() {
+            return Err((self, err));
+        }
+        // SAFETY: `check` covers the same rules as sprs' own validation.
+        Ok(unsafe {
+            CsMatI::new_unchecked(
+                self.storage,
+                self.shape,
+                self.indptr,
+                self.indices,
+                self.data,
+            )
+        })
+    }
+}
+
+impl<N: BackendData, T: BackendData + SpIndex> CompressedParts<N, T> {
+    /// Validate and convert. Unsorted CSC is sorted, as there is no type for it.
+    fn into_matrix(mut self) -> anyhow::Result<CsMatI<N, T, u64>> {
+        self = match self.try_into_matrix() {
+            Ok(matrix) => return Ok(matrix),
+            Err((parts, _)) if parts.storage == CompressedStorage::CSC => parts,
+            Err((_, error)) => return Err(error),
+        };
+        self.check_offsets()?;
+        for range in self.indptr.windows(2) {
+            let range = to_usize(range[0])..to_usize(range[1]);
+            let indices = &mut self.indices[range.clone()];
+            if !indices.is_sorted() {
+                let data = &mut self.data[range];
+                let mut run: Vec<_> = indices.iter().copied().zip(data.iter().cloned()).collect();
+                run.sort_by_key(|x| x.0);
+                for ((index, value), new) in indices.iter_mut().zip(data).zip(run) {
+                    (*index, *value) = new;
+                }
+            }
+        }
+        self.try_into_matrix().map_err(|(_, e)| e)
+    }
+
+    /// For CSR with unsorted or duplicate indices. Anything else is an error.
+    #[expect(clippy::needless_bitwise_bool, reason = "vectorised")]
+    fn into_noncanonical(self) -> anyhow::Result<CsrNonCanonical<N>> {
+        const BLOCK: usize = 64 * 1024;
+        self.check_offsets()?;
+        let (rows, cols) = self.shape;
+        let mut indices = vec![0u64; self.indices.len()];
+        advise_huge_pages(&indices);
+        let widen = |(wide, narrow): (&mut [u64], &[T])| {
+            wide.iter_mut().zip(narrow).fold(true, |ok, (wide, x)| {
+                let x = x.try_index().unwrap_or(usize::MAX);
+                *wide = x as u64;
+                ok & (x < cols)
+            })
+        };
+        let in_range = if indices.len() < MIN_PARALLEL_NNZ {
+            widen((&mut indices, &self.indices))
+        } else {
+            run_isolated(|| {
+                let wide = indices.par_chunks_mut(BLOCK);
+                wide.zip(self.indices.par_chunks(BLOCK)).all(widen)
+            })
+        };
+        if !in_range {
+            bail!("cannot read csr matrix: column index is out of range");
+        }
+        Ok(CsrNonCanonical::new_unchecked(
+            rows,
+            cols,
+            self.indptr,
+            indices,
+            self.data,
+        ))
+    }
 }
 
 impl<N, T: SpIndex> HasShape for CsMatI<N, T, u64> {
@@ -308,11 +419,59 @@ fn build_compressed<T, N>(
     (new_indptr, new_indices, new_data)
 }
 
+/// Sorts the entries of a slot by position. Marking the positions and reading them in order
+/// takes no comparisons, so it is several times faster for slots with many entries.
+struct PositionSorter {
+    /// A bit for each position, all 0 between slots.
+    marks: Vec<u64>,
+    /// Where the value of a marked position is.
+    sources: Vec<usize>,
+}
+
+impl PositionSorter {
+    fn new(n_positions: usize) -> Self {
+        Self {
+            marks: vec![0; n_positions.div_ceil(64)],
+            sources: vec![0; n_positions],
+        }
+    }
+
+    fn sort(&mut self, entries: &mut [(usize, usize)]) {
+        // All marks have to be read
+        if entries.len() < self.marks.len() / 8 {
+            entries.sort_unstable();
+            return;
+        }
+        let mut is_unique = true;
+        for &(position, source) in entries.iter() {
+            let (mark, bit) = (&mut self.marks[position / 64], 1 << (position % 64));
+            is_unique &= *mark & bit == 0;
+            *mark |= bit;
+            self.sources[position] = source;
+        }
+        if !is_unique {
+            self.marks.fill(0);
+            entries.sort_unstable();
+            return;
+        }
+        let mut entries = entries.iter_mut();
+        for (i, mark) in self.marks.iter_mut().enumerate() {
+            let mut bits = std::mem::take(mark);
+            while bits != 0 {
+                let position = i * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let entry = entries.next().expect("as many entries as marks");
+                *entry = (position, self.sources[position]);
+            }
+        }
+    }
+}
+
 /// Selects along the minor axis through a lookup from an original minor
 /// index to its output position(s).
 ///
 /// Generic over `positions` so each [`MinorLookup`] variant gets its own
-/// monomorphised loop. A monotonic selection (`sorted`) emits already-sorted
+/// monomorphised loop. A monotonic selection (without `sorter`) emits already-sorted
 /// runs; otherwise each slot is gathered into a workspace and sorted.
 fn select_by_lookup<N, T, I>(
     indptr: &[u64],
@@ -320,7 +479,7 @@ fn select_by_lookup<N, T, I>(
     data: &[N],
     major_bounds: &SelectInfoElemBounds,
     capacity: usize,
-    sorted: bool,
+    mut sorter: Option<PositionSorter>,
     positions: impl Fn(usize) -> I,
 ) -> (Vec<u64>, Vec<T>, Vec<N>)
 where
@@ -328,32 +487,28 @@ where
     T: SpIndex,
     I: IntoIterator<Item = usize>,
 {
-    let mut workspace: Vec<(usize, N)> = Vec::new();
+    // With the position in `data`
+    let mut workspace: Vec<(usize, usize)> = Vec::new();
     build_compressed(
         indptr,
         major_bounds,
         capacity,
         |range, new_indices, new_data| {
-            if sorted {
+            if let Some(sorter) = &mut sorter {
+                workspace.clear();
+                for j in range {
+                    let positions = positions(indices[j].index()).into_iter();
+                    workspace.extend(positions.map(|pos| (pos, j)));
+                }
+                sorter.sort(&mut workspace);
+                new_indices.extend(workspace.iter().map(|x| -> T { SpIndex::from_usize(x.0) }));
+                new_data.extend(workspace.iter().map(|x| data[x.1].clone()));
+            } else {
                 for j in range {
                     for pos in positions(indices[j].index()) {
                         new_indices.push(SpIndex::from_usize(pos));
                         new_data.push(data[j].clone());
                     }
-                }
-            } else {
-                workspace.clear();
-                for j in range {
-                    workspace.extend(
-                        positions(indices[j].index())
-                            .into_iter()
-                            .map(|pos| (pos, data[j].clone())),
-                    );
-                }
-                workspace.sort_unstable_by_key(|x| x.0);
-                for (pos, val) in workspace.drain(..) {
-                    new_indices.push(SpIndex::from_usize(pos));
-                    new_data.push(val);
                 }
             }
         },
@@ -428,6 +583,7 @@ where
 
     let estimate = estimate_output_nnz(nnz_scanned, minor_bounds.len(), minor_dim);
     let sorted = minor_bounds.is_monotonic();
+    let sorter = (!sorted).then(|| PositionSorter::new(minor_bounds.len()));
     match MinorLookup::build(minor_bounds, minor_dim, nnz_scanned) {
         // Duplicate-free, so at most one output per source nonzero.
         MinorLookup::Dense(table) => select_by_lookup(
@@ -436,7 +592,7 @@ where
             data,
             major_bounds,
             estimate,
-            sorted,
+            sorter,
             |idx| {
                 let pos = table[idx];
                 (pos != NOT_SELECTED).then_some(pos as usize)
@@ -448,7 +604,7 @@ where
             data,
             major_bounds,
             estimate,
-            sorted,
+            sorter,
             |idx| map.get(&idx).into_iter().flatten().copied(),
         ),
     }
@@ -504,53 +660,43 @@ impl<N: BackendData, T: BackendData + SpIndex + ToPrimitive + num::Integer + num
 impl<N: BackendData + std::fmt::Debug, T: BackendData + SpIndex + num::Integer + num::FromPrimitive>
     Stackable for CsMatI<N, T, u64>
 {
-    fn vstack<I: Iterator<Item = Self>>(iter: I) -> anyhow::Result<Self> {
-        let mut iter = iter.peekable();
-        let first = iter.peek().ok_or(anyhow::anyhow!("Empty iterator"))?;
-        let is_csr = first.is_csr();
-        let cols = first.cols();
-
-        if !is_csr {
-            bail!("vstack is only implemented for CSR matrices");
+    fn vstack<I: Iterator<Item = Self>>(mut iter: I) -> anyhow::Result<Self> {
+        fn check<N, T: SpIndex>(m: &CsMatI<N, T, u64>, n_cols: usize) -> anyhow::Result<()> {
+            ensure!(m.is_csr(), "vstack is only implemented for CSR matrices");
+            ensure!(
+                m.cols() == n_cols,
+                "Cannot vstack matrices with different number of columns"
+            );
+            ensure!(
+                m.indptr().as_slice().is_some(),
+                "vstack can only handle contiguous indptr"
+            );
+            Ok(())
         }
 
-        let mut new_rows = 0;
-        let mut new_indptr = Vec::new();
-        let mut new_indices = Vec::new();
-        let mut new_data = Vec::new();
-        let mut current_nnz: u64 = 0;
-        new_indptr.push(0);
-
+        let first = iter.next().context("Empty iterator")?;
+        let (mut n_rows, n_cols) = first.shape();
+        check(&first, n_cols)?;
+        let (mut indptr, mut indices, mut data) = first.into_raw_storage();
         for m in iter {
-            if !m.is_csr() {
-                bail!("Cannot vstack matrices with different layouts (CSR vs CSC)");
-            }
-            if m.cols() != cols {
-                bail!("Cannot vstack matrices with different number of columns");
-            }
-            new_rows += m.rows();
-
-            let indptr = m.indptr();
-            let indptr_slice = indptr
-                .as_slice()
-                .context("vstack can only handle contiguous indptr")?;
-            new_indptr.reserve(indptr_slice.len().saturating_sub(1));
-            new_indices.reserve(m.nnz());
-            new_data.reserve(m.nnz());
-            for &p in &indptr_slice[1..] {
-                new_indptr.push(current_nnz + p);
-            }
-            current_nnz += m.nnz() as u64;
-            new_indices.extend_from_slice(m.indices());
-            new_data.extend_from_slice(m.data());
+            check(&m, n_cols)?;
+            n_rows += m.rows();
+            let start = indices.len() as u64;
+            let (new_indptr, new_indices, new_data) = m.into_raw_storage();
+            indptr.extend(new_indptr[1..].iter().map(|x| start + x));
+            indices.extend_from_slice(&new_indices);
+            data.extend_from_slice(&new_data);
         }
-
-        Ok(CsMatI::new(
-            (new_rows, cols),
-            new_indptr,
-            new_indices,
-            new_data,
-        ))
+        // SAFETY: the rows of valid matrices with as many columns.
+        Ok(unsafe {
+            CsMatI::new_unchecked(
+                CompressedStorage::CSR,
+                (n_rows, n_cols),
+                indptr,
+                indices,
+                data,
+            )
+        })
     }
 }
 
@@ -624,54 +770,170 @@ fn write_as<B: Backend, I: BackendData + SpIndex, J: BackendData + num::FromPrim
     Ok(())
 }
 
-impl<N: BackendData, T: BackendData + SpIndex + num::FromPrimitive> Readable for CsMatI<N, T, u64> {
-    fn read<B: crate::Backend>(container: &crate::backend::DataContainer<B>) -> anyhow::Result<Self>
-    where
-        Self: Sized,
-    {
-        let group = container.as_group()?;
-        let encoding: String = group.get_attr("encoding-type")?;
-        let is_csr = match encoding.as_str() {
-            "csr_matrix" => true,
-            "csc_matrix" => false,
-            _ => bail!("Cannot read CSMatI from container of type {encoding}"),
-        };
+fn read_parts<B: Backend, N: BackendData, T: BackendData + SpIndex + num::FromPrimitive>(
+    container: &DataContainer<B>,
+) -> anyhow::Result<CompressedParts<N, T>> {
+    let group = container.as_group()?;
+    let encoding: String = group.get_attr("encoding-type")?;
+    let storage = match encoding.as_str() {
+        "csr_matrix" => CompressedStorage::CSR,
+        "csc_matrix" => CompressedStorage::CSC,
+        _ => bail!("Cannot read CSMatI from container of type {encoding}"),
+    };
 
-        let shape: Vec<u64> = group.get_attr("shape")?;
-        if shape.len() != 2 {
-            bail!("sparse matrix shape must have length 2");
-        }
-        let data_ds = group.open_dataset("data")?;
-        let indptr_ds = group.open_dataset("indptr")?;
-        let indices_ds = group.open_dataset("indices")?;
+    let shape: Vec<u64> = group.get_attr("shape")?;
+    if shape.len() != 2 {
+        bail!("sparse matrix shape must have length 2");
+    }
+    let data_ds = group.open_dataset("data")?;
+    let indptr_ds = group.open_dataset("indptr")?;
+    let indices_ds = group.open_dataset("indices")?;
 
-        let (data, (indptr, indices)) = rayon::join(
-            || {
-                data_ds
-                    .read_array_cast::<N, Ix1>()
-                    .map(|x| x.into_raw_vec_and_offset().0)
-            },
+    let (data, (indptr, indices)) = run_isolated(|| {
+        rayon::join(
+            || data_ds.read_array_cast::<N, Ix1>(),
             || {
                 rayon::join(
                     || read_indices::<B, _, u64>(&indptr_ds),
                     || read_indices::<B, _, T>(&indices_ds),
                 )
             },
-        );
-
-        let storage = if is_csr {
-            CompressedStorage::CSR
-        } else {
-            CompressedStorage::CSC
-        };
-        try_new_checked_parallel(
-            storage,
-            (to_usize(shape[0]), to_usize(shape[1])),
-            indptr?,
-            indices?,
-            data?,
         )
+    });
+    Ok(CompressedParts {
+        storage,
+        shape: (to_usize(shape[0]), to_usize(shape[1])),
+        indptr: indptr?,
+        indices: indices?,
+        data: data?.into_raw_vec_and_offset().0,
+    })
+}
+
+impl<N: BackendData, T: BackendData + SpIndex + num::FromPrimitive> Readable for CsMatI<N, T, u64> {
+    fn read<B: crate::Backend>(container: &crate::backend::DataContainer<B>) -> anyhow::Result<Self>
+    where
+        Self: Sized,
+    {
+        read_parts::<B, N, T>(container)?.into_matrix()
     }
+}
+
+/// Read a CSR matrix, non-canonical if indices are unsorted or duplicate.
+pub(crate) fn read_csr_any<B, N, T>(container: &DataContainer<B>) -> anyhow::Result<ArrayData>
+where
+    B: Backend,
+    N: BackendData,
+    T: BackendData + SpIndex + num::FromPrimitive,
+    CsMatI<N, T, u64>: Into<ArrayData>,
+    CsrNonCanonical<N>: Into<ArrayData>,
+{
+    match read_parts::<B, N, T>(container)?.try_into_matrix() {
+        Ok(matrix) => Ok(matrix.into()),
+        Err((parts, _)) => Ok(parts.into_noncanonical()?.into()),
+    }
+}
+
+/// Same for a selection. Only selected rows are checked.
+pub(crate) fn read_select_csr_any<B, N, T, S>(
+    container: &DataContainer<B>,
+    shape: &Shape,
+    info: &[S],
+) -> anyhow::Result<ArrayData>
+where
+    B: Backend,
+    N: BackendData,
+    T: BackendData + SpIndex + ToPrimitive + num::Integer + num::FromPrimitive,
+    S: AsRef<SelectInfoElem>,
+    CsMatI<N, T, u64>: Into<ArrayData>,
+    CsrNonCanonical<N>: Into<ArrayData>,
+{
+    let full = SelectInfoElem::full();
+    let rows = info.first().map_or(&full, AsRef::as_ref);
+    let columns = info.get(1).map_or(&full, AsRef::as_ref);
+    if rows.is_full() && columns.is_full() {
+        return read_csr_any::<B, N, T>(container);
+    }
+    let rows = SelectInfoElemBounds::new(rows, shape[0])?;
+    let parts = read_major::<B, N, T>(
+        container,
+        CompressedStorage::CSR,
+        (shape[0], shape[1]),
+        &rows,
+    )?;
+    let select = [&full, columns];
+    Ok(match parts.try_into_matrix() {
+        Ok(matrix) if columns.is_full() => matrix.into(),
+        Ok(matrix) => matrix.try_select(&select)?.into(),
+        Err((parts, _)) => {
+            let matrix = parts.into_noncanonical()?;
+            if columns.is_full() {
+                matrix.into()
+            } else {
+                matrix.try_select(&select)?.into()
+            }
+        }
+    })
+}
+
+/// Read selected rows (CSR) or columns (CSC).
+fn read_major<B: Backend, N: BackendData, T: BackendData + SpIndex + num::FromPrimitive>(
+    container: &DataContainer<B>,
+    storage: CompressedStorage,
+    shape: (usize, usize),
+    selected: &SelectInfoElemBounds<'_>,
+) -> anyhow::Result<CompressedParts<N, T>> {
+    let group = container.as_group()?;
+    let indptr_ds = group.open_dataset("indptr")?;
+    let data_ds = group.open_dataset("data")?;
+    let indices_ds = group.open_dataset("indices")?;
+
+    let n_selected = selected.len();
+    let mut rows = selected.to_ranges();
+    for x in &mut rows {
+        x.end += 1;
+    }
+    let offsets: Vec<u64> = read_indices_ranges::<B, _, _>(&indptr_ds, &rows)?;
+
+    // Invalid offsets are caught later.
+    let mut indptr = Vec::with_capacity(n_selected + 1);
+    indptr.push(0);
+    let mut nonzeros = Vec::with_capacity(rows.len());
+    let (mut rest, mut nnz) = (offsets.as_slice(), 0_u64);
+    for rows in rows {
+        let (run, others) = rest
+            .split_at_checked(rows.len())
+            .context("missing indptr values")?;
+        rest = others;
+        let (&first, &last) = run.first().zip(run.last()).context("empty indptr")?;
+        if last < first {
+            bail!("indptr values are not sorted");
+        }
+        let offsets = run[1..].iter();
+        indptr.extend(offsets.map(|x| nnz.wrapping_add(x.wrapping_sub(first))));
+        nonzeros.push(to_usize(first)..to_usize(last));
+        nnz += last - first;
+    }
+
+    let read_data = || data_ds.read_ranges_cast::<N>(&nonzeros);
+    let read_indices = || read_indices_ranges::<B, _, T>(&indices_ds, &nonzeros);
+    let (data, indices) = if to_usize(nnz) < B::MIN_PARALLEL_READ {
+        (read_data(), read_indices())
+    } else {
+        run_isolated(|| rayon::join(read_data, read_indices))
+    };
+    let (data, indices) = (data?, indices?);
+
+    let shape = match storage {
+        CompressedStorage::CSR => (n_selected, shape.1),
+        CompressedStorage::CSC => (shape.0, n_selected),
+    };
+    Ok(CompressedParts {
+        storage,
+        shape,
+        indptr,
+        indices,
+        data,
+    })
 }
 
 impl<N: BackendData, T: BackendData + SpIndex + ToPrimitive + num::Integer + num::FromPrimitive>
@@ -713,81 +975,15 @@ impl<N: BackendData, T: BackendData + SpIndex + ToPrimitive + num::Integer + num
         }
 
         let shape = Self::get_shape(container)?;
-        let major_axis = if let DataType::CsrMatrix { .. } = data_type {
-            0
+        let (storage, major_axis) = if let DataType::CsrMatrix { .. } = data_type {
+            (CompressedStorage::CSR, 0)
         } else {
-            1
+            (CompressedStorage::CSC, 1)
         };
         let minor_axis = 1 - major_axis;
         let major_bounds = SelectInfoElemBounds::new(&selection[major_axis], shape[major_axis])?;
-        let (major_len, runs) = contiguous_runs(&major_bounds);
-        let minor_len = shape[minor_axis];
-
-        let res = if runs.is_empty() {
-            if major_axis == 0 {
-                CsMatI::try_new((0, minor_len), vec![0], Vec::new(), Vec::new())
-                    .map_err(|(_, _, _, e)| anyhow::anyhow!("Cannot read csr matrix {e}"))?
-            } else {
-                CsMatI::try_new_csc((minor_len, 0), vec![0], Vec::new(), Vec::new())
-                    .map_err(|(_, _, _, e)| anyhow::anyhow!("Cannot read csc matrix {e}"))?
-            }
-        } else {
-            type SparseRun<N, T> = (Vec<u64>, Vec<T>, Vec<N>);
-
-            let group = container.as_group()?;
-            let indptr_ds = group.open_dataset("indptr")?;
-            let data_ds = group.open_dataset("data")?;
-            let indices_ds = group.open_dataset("indices")?;
-
-            let run_results: Vec<anyhow::Result<SparseRun<N, T>>> = runs
-                .par_iter()
-                .map(|&(start, end)| {
-                    let indptr = read_indices_slice::<B, _, u64, _>(
-                        &indptr_ds,
-                        &[SelectInfoElem::from(start..end + 1)],
-                    )?;
-                    let nnz_start = to_usize(indptr[0]);
-                    let nnz_end = to_usize(*indptr.last().context("empty indptr")?);
-                    let nnz_slice = [SelectInfoElem::from(nnz_start..nnz_end)];
-                    let (data, indices) = rayon::join(
-                        || {
-                            data_ds
-                                .read_array_slice_cast::<N, Ix1, _>(&nnz_slice)
-                                .map(|x| x.into_raw_vec_and_offset().0)
-                        },
-                        || read_indices_slice::<B, _, T, _>(&indices_ds, &nnz_slice),
-                    );
-                    Ok((indptr, indices?, data?))
-                })
-                .collect();
-            let run_parts: Vec<(Vec<u64>, Vec<T>, Vec<N>)> =
-                run_results.into_iter().collect::<anyhow::Result<_>>()?;
-
-            let total_nnz: usize = run_parts.iter().map(|(_, indices, _)| indices.len()).sum();
-            let mut new_indptr = Vec::with_capacity(major_len + 1);
-            let mut new_indices = Vec::with_capacity(total_nnz);
-            let mut new_data = Vec::with_capacity(total_nnz);
-            let mut current_nnz = 0_u64;
-            new_indptr.push(0);
-
-            for (indptr, indices, data) in run_parts {
-                let base = indptr[0];
-                for offset in &indptr[1..] {
-                    new_indptr.push(current_nnz + offset - base);
-                }
-                current_nnz += indptr.last().copied().unwrap_or(base) - base;
-                new_indices.extend(indices);
-                new_data.extend(data);
-            }
-
-            if major_axis == 0 {
-                CsMatI::try_new((major_len, minor_len), new_indptr, new_indices, new_data)
-                    .map_err(|(_, _, _, e)| anyhow::anyhow!("Cannot read csr matrix {e}"))?
-            } else {
-                CsMatI::try_new_csc((minor_len, major_len), new_indptr, new_indices, new_data)
-                    .map_err(|(_, _, _, e)| anyhow::anyhow!("Cannot read csc matrix {e}"))?
-            }
-        };
+        let res = read_major::<B, N, T>(container, storage, (shape[0], shape[1]), &major_bounds)?
+            .into_matrix()?;
 
         if selection[minor_axis].is_full() {
             Ok(res)
@@ -797,39 +993,6 @@ impl<N: BackendData, T: BackendData + SpIndex + ToPrimitive + num::Integer + num
             res.try_select(&minor_only)
         }
     }
-}
-
-fn contiguous_runs(bounds: &SelectInfoElemBounds<'_>) -> (usize, Vec<(usize, usize)>) {
-    if let SelectInfoElemBounds::Slice(slice) = bounds
-        && slice.step == 1
-    {
-        let len = slice.end - slice.start;
-        let runs = if len == 0 {
-            Vec::new()
-        } else {
-            vec![(slice.start, slice.end)]
-        };
-        return (len, runs);
-    }
-
-    let mut indices = bounds.iter();
-    let len = indices.len();
-    let Some(mut start) = indices.next() else {
-        return (0, Vec::new());
-    };
-    let mut prev = start;
-    let mut runs = Vec::new();
-    for idx in indices {
-        if idx == prev + 1 {
-            prev = idx;
-        } else {
-            runs.push((start, prev + 1));
-            start = idx;
-            prev = idx;
-        }
-    }
-    runs.push((start, prev + 1));
-    (len, runs)
 }
 
 impl<N: BackendData, T: BackendData + SpIndex> WritableArray for &CsMatI<N, T, u64> {}
@@ -1007,6 +1170,65 @@ mod sparse_tests {
 
             let selected = TriMatI::from(&nc.try_select(&info).unwrap()).to_csr::<u64>();
             assert_matches_dense(&selected, &expected, cols.len());
+        }
+    }
+
+    /// Short and long rows, which are sorted in different ways, also with values for the same place.
+    #[test]
+    fn test_select_in_another_order() {
+        const N_COLS: usize = 3000;
+        let mut state = 1_usize;
+        let mut random = |n: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % n
+        };
+        for has_duplicates in [false, true] {
+            let mut rows: Vec<Vec<(usize, usize)>> = Vec::new();
+            for n in [0, 1, 4, 5, 6, 7, 100, 2000, 3, 1000] {
+                let columns = (0..n).map(|_| random(N_COLS));
+                let columns: Vec<_> = if has_duplicates {
+                    columns.collect()
+                } else {
+                    let columns: std::collections::BTreeSet<_> = columns.collect();
+                    columns.into_iter().collect()
+                };
+                rows.push(columns.into_iter().map(|x| (x, random(1000))).collect());
+            }
+            let ends = rows.iter().scan(0, |n, x| {
+                *n += x.len() as u64;
+                Some(*n)
+            });
+            let matrix = CsrNonCanonical::from_csr_data(
+                rows.len(),
+                N_COLS,
+                std::iter::once(0).chain(ends).collect(),
+                rows.iter().flatten().map(|x| x.0 as u64).collect(),
+                rows.iter().flatten().map(|x| x.1).collect(),
+            )
+            .unwrap();
+            let mut order: Vec<usize> = (0..N_COLS).collect();
+            for i in (1..N_COLS).rev() {
+                order.swap(i, random(i + 1));
+            }
+            for n_selected in [N_COLS, 700] {
+                let order = &order[..n_selected];
+                let found = matrix
+                    .try_select(&[SelectInfoElem::full(), SelectInfoElem::from(order.to_vec())])
+                    .unwrap();
+                let (indptr, indices, values) = found.csr_data();
+                for (i, row) in rows.iter().enumerate() {
+                    let position =
+                        |x: &(usize, usize)| Some((order.iter().position(|i| *i == x.0)?, x.1));
+                    let mut expected: Vec<_> = row.iter().filter_map(position).collect();
+                    expected.sort_by_key(|x| x.0);
+                    let range = to_usize(indptr[i])..to_usize(indptr[i + 1]);
+                    let indices = indices[range.clone()].iter().map(|x| to_usize(*x));
+                    let found: Vec<_> = indices.zip(values[range].iter().copied()).collect();
+                    assert_eq!(found, expected, "row {i}");
+                }
+            }
         }
     }
 

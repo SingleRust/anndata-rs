@@ -7,10 +7,12 @@ pub use array::*;
 pub use data_traits::*;
 pub use mapping::*;
 
-use crate::backend::{Backend, DataContainer, DataType, GroupOp};
+use crate::backend::{
+    AttributeOp, Backend, DataContainer, DataType, DatasetOp, Draft, GroupOp, ScalarType,
+};
 
 use anyhow::{Ok, Result, bail};
-use ndarray::{Array, RemoveAxis};
+use ndarray::{Array, ArrayD, RemoveAxis};
 use polars::frame::DataFrame;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -153,9 +155,23 @@ impl Readable for Data {
             | DataType::CsrMatrix { .. } => ArrayData::read(container).map(Into::into),
             DataType::Scalar(_) => DynScalar::read(container).map(Into::into),
             DataType::Mapping => Mapping::read(container).map(Into::into),
-            DataType::NullableArray => bail!("Cannot read NullableArray into Data"),
+            DataType::NullableArray => read_text(container).map(Into::into),
         }
     }
+}
+
+/// Text from pandas 3, which has a mask even if nothing is missing.
+fn read_text<B: Backend>(container: &DataContainer<B>) -> Result<ArrayData> {
+    let group = container.as_group()?;
+    let values = group.open_dataset("values")?;
+    if values.dtype()? != ScalarType::String {
+        bail!("Cannot read NullableArray into Data");
+    }
+    let mask: ArrayD<bool> = group.open_dataset("mask")?.read_array()?;
+    if mask.iter().any(|x| *x) {
+        bail!("Cannot read text with missing values into Data");
+    }
+    values.read_dyn_array().map(ArrayData::Array)
 }
 
 impl Element for Data {
@@ -177,6 +193,14 @@ impl Element for Data {
 }
 
 impl Writable for Data {
+    fn check<B: Backend>(&self) -> Result<()> {
+        match self {
+            Data::ArrayData(data) => data.check::<B>(),
+            Data::Scalar(data) => data.check::<B>(),
+            Data::Mapping(data) => data.check::<B>(),
+        }
+    }
+
     fn write<B: Backend, G: GroupOp<B>>(
         &self,
         location: &G,
@@ -187,5 +211,13 @@ impl Writable for Data {
             Data::Scalar(data) => data.write(location, name),
             Data::Mapping(data) => data.write(location, name),
         }
+    }
+
+    fn stage<B: Backend>(&self, draft: &mut Draft<B>, old: &DataContainer<B>) -> Result<()> {
+        if let Data::Scalar(data) = self {
+            return data.stage(draft, old);
+        }
+        let (group, name) = draft.replace(&old.path(), None)?;
+        self.write(group, &name).map(drop)
     }
 }

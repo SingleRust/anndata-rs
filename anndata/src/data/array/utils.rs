@@ -4,11 +4,12 @@ use crate::backend::{
 };
 use crate::data::{SelectInfoElem, Shape};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use itertools::Itertools;
 use num::Integer;
 use num::traits::{FromPrimitive, ToPrimitive};
 use sprs::{CsMatI, SpIndex};
+use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FormatError {
@@ -19,16 +20,20 @@ pub enum FormatError {
     NonmonotonicMinorIndices,
     DuplicateEntry,
 }
-use ndarray::{Array2, ArrayView, RemoveAxis};
+use ndarray::{ArrayD, ArrayView, ArrayViewD, Axis, RemoveAxis};
 use smallvec::SmallVec;
 
 use super::CsrNonCanonical;
+
+/// Limit for rows that wait for a full storage block.
+const MAX_PENDING_BYTES: usize = 128 << 20;
 
 pub struct ExtendableDataset<B: Backend, T> {
     dataset: B::Dataset,
     capacity: Shape,
     size: Shape,
-    elem_type: std::marker::PhantomData<T>,
+    /// Rows that do not fill a storage block yet.
+    pending: Option<Box<ArrayD<T>>>,
 }
 
 impl<B: Backend, T: BackendData> ExtendableDataset<B, T> {
@@ -42,7 +47,7 @@ impl<B: Backend, T: BackendData> ExtendableDataset<B, T> {
         G: GroupOp<B>,
     {
         let block_size = alloc_block_size_with_shape(&capacity, 16384);
-        let dataset = group.new_empty_dataset::<T>(
+        let dataset = group.new_growing_dataset::<T>(
             name,
             &capacity,
             WriteConfig {
@@ -54,7 +59,7 @@ impl<B: Backend, T: BackendData> ExtendableDataset<B, T> {
             dataset,
             size: std::iter::repeat_n(0, capacity.ndim()).collect(),
             capacity,
-            elem_type: std::marker::PhantomData,
+            pending: None,
         })
     }
 
@@ -94,30 +99,83 @@ impl<B: Backend, T: BackendData> ExtendableDataset<B, T> {
     ///
     /// Returns an error if the shapes of the existing data and `data` differ on a non-extended axis, or the backend fails to resize or write the dataset.
     pub fn extend<D: RemoveAxis>(&mut self, axis: usize, data: ArrayView<'_, T, D>) -> Result<()> {
+        let mut data = data.into_dyn();
+        if axis != 0 {
+            self.flush()?;
+            return self.write(axis, data);
+        }
+        if data.is_empty() {
+            // Rows without columns count, no rows can still set the number of columns.
+            if data.len_of(Axis(0)) > 0 || self.pending.is_none() {
+                self.flush()?;
+                self.write(axis, data)?;
+            }
+            return Ok(());
+        }
+        let rows = self.rows_per_write(&data);
+        if let Some(mut pending) = self.pending.take() {
+            let missing = rows.saturating_sub(pending.len_of(Axis(0)));
+            let missing = missing.min(data.len_of(Axis(0)));
+            let (start, rest) = data.split_at(Axis(0), missing);
+            pending
+                .append(Axis(0), start)
+                .context("Cannot concatenate arrays of different shapes")?;
+            if pending.len_of(Axis(0)) < rows {
+                self.pending = Some(pending);
+                return Ok(());
+            }
+            self.write(0, pending.view())?;
+            data = rest;
+        }
+        let full = data.len_of(Axis(0)) / rows * rows;
+        let (full, rest) = data.split_at(Axis(0), full);
+        self.write(0, full)?;
+        if !rest.is_empty() {
+            self.pending = Some(Box::new(rest.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Rows of whole storage blocks, unless these are too large to keep in memory.
+    fn rows_per_write(&self, data: &ArrayViewD<'_, T>) -> usize {
+        let row_bytes = data.len() / data.len_of(Axis(0)) * size_of::<T>();
+        let max = (MAX_PENDING_BYTES / row_bytes.max(1)).max(1);
+        let block = self.dataset.write_block_shape();
+        block.map_or(1, |x| x[0].clamp(1, max))
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        match self.pending.take() {
+            Some(pending) => self.write(0, pending.view()),
+            None => Ok(()),
+        }
+    }
+
+    fn write(&mut self, axis: usize, data: ArrayViewD<'_, T>) -> Result<()> {
+        let (new_size, slice): (Vec<usize>, SmallVec<[SelectInfoElem; 3]>) = self
+            .size
+            .as_ref()
+            .iter()
+            .zip(data.shape())
+            .enumerate()
+            .map(|(i, (x, y))| {
+                if i == axis {
+                    let s = *x + *y;
+                    Ok((s, (*x..s).into()))
+                } else if x == y || self.size.as_ref()[axis] == 0 {
+                    Ok((*y, (0..*y).into()))
+                } else {
+                    bail!("Cannot concatenate arrays of different shapes");
+                }
+            })
+            .process_results(|x| x.unzip())?;
+        let new_size = new_size.into();
+        self.check_or_grow(&new_size, 10000)?;
         if !data.is_empty() {
-            let (new_size, slice): (Vec<usize>, SmallVec<[SelectInfoElem; 3]>) = self
-                .size
-                .as_ref()
-                .iter()
-                .zip(data.shape())
-                .enumerate()
-                .map(|(i, (x, y))| {
-                    if i == axis {
-                        let s = *x + *y;
-                        Ok((s, (*x..s).into()))
-                    } else if x == y || *x == 0 {
-                        Ok((*y, (0..*y).into()))
-                    } else {
-                        bail!("Cannot concatenate arrays of different shapes");
-                    }
-                })
-                .process_results(|x| x.unzip())?;
-            let new_size = new_size.into();
-            self.check_or_grow(&new_size, 10000)?;
             self.dataset
                 .write_array_slice(data.into(), slice.as_ref())?;
-            self.size = new_size;
         }
+        self.size = new_size;
         Ok(())
     }
 
@@ -127,6 +185,7 @@ impl<B: Backend, T: BackendData> ExtendableDataset<B, T> {
     ///
     /// Returns an error if the backend fails to resize the dataset.
     pub fn finish(mut self) -> Result<B::Dataset> {
+        self.flush()?;
         self.dataset.reshape(&self.size)?;
         Ok(self.dataset)
     }
@@ -341,29 +400,6 @@ where
     (num_rows, num_cols, indptr, indices, data)
 }
 
-pub(crate) fn array_major_minor_index<T: Clone>(
-    major_idx: &[Option<usize>],
-    minor_idx: &[Option<usize>],
-    data: &Array2<T>,
-    fill_value: &T,
-) -> Array2<T> {
-    Array2::from_shape_fn((major_idx.len(), minor_idx.len()), |(i, j)| {
-        if let (Some(i), Some(j)) = (major_idx[i], minor_idx[j]) {
-            data[(i, j)].clone()
-        } else {
-            fill_value.clone()
-        }
-    })
-}
-
-pub(crate) fn array_major_minor_index_default<T: Default + Clone>(
-    major_idx: &[Option<usize>],
-    minor_idx: &[Option<usize>],
-    data: &Array2<T>,
-) -> Array2<T> {
-    array_major_minor_index(major_idx, minor_idx, data, &T::default())
-}
-
 pub(crate) fn alloc_block_size_with_shape(shape: &Shape, total: usize) -> Shape {
     let mut block_size = vec![0; shape.ndim()];
     let mut n = shape.ndim();
@@ -372,7 +408,8 @@ pub(crate) fn alloc_block_size_with_shape(shape: &Shape, total: usize) -> Shape 
     let mut visit_order: Vec<_> = (0..n).collect();
     visit_order.sort_by_key(|&i| shape[i]);
     for i in visit_order {
-        let s = shape[i];
+        // Empty for now, or without columns
+        let s = shape[i].max(1);
         if s < bs {
             block_size[i] = s;
             n -= 1;
@@ -393,6 +430,23 @@ pub(crate) fn alloc_block_size_with_shape(shape: &Shape, total: usize) -> Shape 
 )]
 fn get_block_size(n: usize, total: usize) -> usize {
     (total as f64).powf(1.0 / n as f64).ceil() as usize
+}
+
+/// Backends replace existing files, so an output must not be read from.
+///
+/// # Errors
+///
+/// Returns an error if both are the same file.
+pub fn check_output(input: &Path, output: &Path) -> Result<()> {
+    let is_same = input == output
+        || std::fs::canonicalize(input)
+            .is_ok_and(|x| std::fs::canonicalize(output).is_ok_and(|y| x == y));
+    ensure!(
+        !is_same,
+        "cannot overwrite {} while reading from it",
+        input.display()
+    );
+    Ok(())
 }
 
 const _: () = assert!(usize::BITS >= 64, "anndata-rs needs a 64-bit target");

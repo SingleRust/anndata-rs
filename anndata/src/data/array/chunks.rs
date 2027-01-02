@@ -5,10 +5,13 @@ use crate::{ArrayElem, Selectable};
 use super::{CsrNonCanonical, DynCsrNonCanonical, DynIndSparseMatrix, DynSparseMatrix};
 use crate::backend::get_default_write_config;
 use crate::data::data_traits::peek_scalar_type;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use itertools::Itertools;
-use ndarray::{Array, Array1, ArrayD, ArrayView1, RemoveAxis};
+use ndarray::{Array, ArrayD, ArrayView1, RemoveAxis};
 use sprs::{CsMatI, SpIndex};
+
+/// Initial rows of a dataset that is written in blocks.
+const GROWING_ROWS: usize = 16384;
 
 pub enum MatrixBuilder<B: Backend> {
     CsrMatrix(CsrMatrixBuilder<B>),
@@ -62,8 +65,61 @@ impl<B: Backend> MatrixBuilder<B> {
     }
 }
 
+/// The indices of a sparse matrix that is written in blocks. Like in Python, `i32` if they fit.
+enum IndexWriter<B: Backend> {
+    /// The type depends on the first block.
+    Empty,
+    I32(ExtendableDataset<B, i32>, Vec<i32>),
+    I64(ExtendableDataset<B, i64>, Vec<i64>),
+}
+
+impl<B: Backend> IndexWriter<B> {
+    /// All `indices` have to be less than `inner`, which has to stay the same.
+    fn add<T: SpIndex>(&mut self, group: &B::Group, inner: usize, indices: &[T]) -> Result<()> {
+        fn extend<B: Backend, T: SpIndex, I: BackendData>(
+            dataset: &mut ExtendableDataset<B, I>,
+            workspace: &mut Vec<I>,
+            indices: &[T],
+            convert: impl Fn(&T) -> Option<I>,
+        ) -> Result<()> {
+            workspace.clear();
+            workspace.reserve(indices.len());
+            for x in indices {
+                workspace.push(convert(x).context("sparse index is too large")?);
+            }
+            dataset.extend(0, ArrayView1::from(&*workspace))
+        }
+
+        if let Self::Empty = self {
+            let capacity = GROWING_ROWS.into();
+            *self = if i32::try_from(inner).is_ok() {
+                let dataset = ExtendableDataset::with_capacity(group, "indices", capacity)?;
+                Self::I32(dataset, Vec::new())
+            } else {
+                let dataset = ExtendableDataset::with_capacity(group, "indices", capacity)?;
+                Self::I64(dataset, Vec::new())
+            };
+        }
+        match self {
+            Self::Empty => Ok(()),
+            Self::I32(dataset, workspace) => extend(dataset, workspace, indices, T::to_i32),
+            Self::I64(dataset, workspace) => extend(dataset, workspace, indices, T::to_i64),
+        }
+    }
+
+    fn finish(mut self, group: &B::Group) -> Result<()> {
+        self.add::<i32>(group, 0, &[])?;
+        match self {
+            Self::Empty => {}
+            Self::I32(dataset, _) => drop(dataset.finish()?),
+            Self::I64(dataset, _) => drop(dataset.finish()?),
+        }
+        Ok(())
+    }
+}
+
 pub struct CsrMatrixBuilder<B: Backend> {
-    indices: ExtendableDataset<B, i64>,
+    indices: IndexWriter<B>,
     data: ArrayBuilder<B>,
     indptr: Vec<i64>,
     num_rows: usize,
@@ -75,16 +131,15 @@ pub struct CsrMatrixBuilder<B: Backend> {
 impl<B: Backend> CsrMatrixBuilder<B> {
     fn new<G: GroupOp<B>>(location: &G, name: &str, dtype: ScalarType) -> Result<Self> {
         let mut group = location.new_group(name)?;
-        group.new_attr("encoding-type", "csr_matrix")?;
-        group.new_attr("encoding-version", "0.1.0")?;
-        group.new_attr("h5sparse_format", "csr")?;
+        group.new_json_attrs(&[
+            ("encoding-type", "csr_matrix".into()),
+            ("encoding-version", "0.1.0".into()),
+            ("h5sparse_format", "csr".into()),
+        ])?;
 
         let data = ArrayBuilder::new(&group, "data", dtype, 1)?;
-        let indices: ExtendableDataset<B, i64> =
-            ExtendableDataset::with_capacity(&group, "indices", 1000.into())?;
-
         Ok(Self {
-            indices,
+            indices: IndexWriter::Empty,
             data,
             indptr: Vec::new(),
             num_rows: 0,
@@ -95,54 +150,30 @@ impl<B: Backend> CsrMatrixBuilder<B> {
     }
 
     fn add(&mut self, csr: ArrayData) -> Result<()> {
-        fn helper<B, T, V>(builder: &mut CsrMatrixBuilder<B>, mat: CsMatI<V, T, u64>) -> Result<()>
-        where
-            B: Backend,
-            T: SpIndex + BackendData,
-            V: BackendData + Clone,
-            ArrayData: From<Array1<V>>,
-        {
-            let c = mat.cols();
-            if *builder.num_cols.get_or_insert(c) == c {
-                builder.num_rows += mat.rows();
-                let (indptr, indices, data) = mat.into_raw_storage();
-
-                for &x in &indptr[..indptr.len() - 1] {
-                    builder.indptr.push(i64::try_from(x + builder.nnz)?);
-                }
-                builder.nnz += *indptr.last().unwrap_or(&0);
-
-                builder.data.add(Array::from_vec(data).into())?;
-                let indices: Array1<i64> = indices
-                    .iter()
-                    .map(|x| x.to_i64().context("sparse index does not fit into i64"))
-                    .try_collect()?;
-                builder.indices.extend(0, indices.view())?;
-
-                Ok(())
-            } else {
-                bail!("All matrices must have the same number of columns");
-            }
-        }
-
-        let ArrayData::CsrMatrix(csr) = csr else {
-            bail!("Expected CsrMatrix");
-        };
+        // Rows with unsorted or duplicate columns are written as they are
+        let csr = DynCsrNonCanonical::try_from(csr)?;
         macro_rules! fun {
-            ($variant:ident, $mat:expr) => {
-                helper(self, $mat)
-            };
+            ($variant:ident, $mat:expr) => {{
+                let (rows, cols) = ($mat.nrows(), $mat.ncols());
+                ensure!(
+                    *self.num_cols.get_or_insert(cols) == cols,
+                    "All matrices must have the same number of columns"
+                );
+                self.num_rows += rows;
+                let (indptr, indices, data) = $mat.disassemble();
+                for &x in &indptr[..rows] {
+                    self.indptr.push(i64::try_from(x + self.nnz)?);
+                }
+                self.nnz += indptr[rows];
+                self.data.add(Array::from_vec(data).into())?;
+                self.indices.add(&self.group, cols, &indices)
+            }};
         }
-        macro_rules! fun_ind {
-            ($variant:ident, $mat:expr) => {
-                crate::macros::dyn_map!($mat, DynSparseMatrix, fun)
-            };
-        }
-        crate::macros::dyn_index_map!(csr, DynIndSparseMatrix, fun_ind)
+        crate::macros::dyn_map!(csr, DynCsrNonCanonical, fun)
     }
 
     fn finish(mut self) -> Result<DataContainer<B>> {
-        self.indices.finish()?;
+        self.indices.finish(&self.group)?;
         self.data.finish()?;
         self.indptr.push(i64::try_from(self.nnz)?);
         self.group
@@ -175,11 +206,13 @@ impl<B: Backend> ArrayBuilder<B> {
     where
         G: GroupOp<B>,
     {
-        let chunk_size = vec![1000; ndim].into();
+        let mut capacity = vec![1000; ndim];
+        capacity[0] = GROWING_ROWS;
+        let capacity = capacity.into();
         macro_rules! fun {
             ($ty:ident) => {
                 paste::paste! {
-                    Self::[<$ty:camel>](ExtendableDataset::with_capacity(location, name, chunk_size)?)
+                    Self::[<$ty:camel>](ExtendableDataset::with_capacity(location, name, capacity)?)
                 }
             };
         }
@@ -206,8 +239,10 @@ impl<B: Backend> ArrayBuilder<B> {
         }
         let (dataset, encoding_type) = crate::macros::dyn_map!(self, Self, fun);
         let mut container = DataContainer::<B>::Dataset(dataset);
-        container.new_attr("encoding-type", encoding_type)?;
-        container.new_attr("encoding-version", "0.2.0")?;
+        container.new_json_attrs(&[
+            ("encoding-type", encoding_type.into()),
+            ("encoding-version", "0.2.0".into()),
+        ])?;
         Ok(container)
     }
 }
@@ -276,15 +311,11 @@ impl<D: RemoveAxis, T: BackendData> ArrayChunk for Array<T, D> {
         G: GroupOp<B>,
     {
         let mut iter = iter.peekable();
-        let chunk_size = iter
-            .peek()
-            .context("input iterator is empty")?
-            .shape()
-            .iter()
-            .map(|&x| x.min(1000))
-            .collect();
+        let first = iter.peek().context("input iterator is empty")?;
+        let mut capacity = first.shape().to_vec();
+        capacity[0] = GROWING_ROWS;
         let mut data: ExtendableDataset<B, T> =
-            ExtendableDataset::with_capacity(location, name, chunk_size)?;
+            ExtendableDataset::with_capacity(location, name, capacity.into())?;
 
         iter.try_for_each(|x| data.extend(0, x.view()))?;
         let dataset = data.finish()?;
@@ -294,8 +325,10 @@ impl<D: RemoveAxis, T: BackendData> ArrayChunk for Array<T, D> {
             "array"
         };
         let mut container = DataContainer::<B>::Dataset(dataset);
-        container.new_attr("encoding-type", encoding_type)?;
-        container.new_attr("encoding-version", "0.2.0")?;
+        container.new_json_attrs(&[
+            ("encoding-type", encoding_type.into()),
+            ("encoding-version", "0.2.0".into()),
+        ])?;
         Ok(container)
     }
 }
@@ -343,7 +376,7 @@ impl ArrayChunk for DynIndSparseMatrix {
         B: Backend,
         G: GroupOp<B>,
     {
-        // The writer stores i64 indices anyway, so chunks may have any index type.
+        // Chunks can have any index type, the writer has its own.
         iter.map(DynSparseMatrix::<i64>::try_from)
             .process_results(|x| DynSparseMatrix::write_by_chunk(x, location, name))?
     }
@@ -393,13 +426,7 @@ impl<N: BackendData + std::fmt::Debug, T: BackendData + SpIndex + num::Integer +
                 (mat.cols(), mat.rows())
             };
             let indptr = mat.indptr();
-            writer.add(
-                outer,
-                inner,
-                indptr.raw_storage(),
-                mat.indices(),
-                mat.data(),
-            )?;
+            writer.add(outer, inner, &indptr.to_proper(), mat.indices(), mat.data())?;
         }
         writer.finish()
     }
@@ -411,7 +438,7 @@ struct CompressedWriter<B: Backend, N> {
     is_csr: bool,
     // i64 like anndata, since nnz is only known at the end
     indptr: ExtendableDataset<B, i64>,
-    indices: ExtendableDataset<B, i64>,
+    indices: IndexWriter<B>,
     data: ExtendableDataset<B, N>,
     num_outer: usize,
     num_inner: Option<usize>,
@@ -423,13 +450,15 @@ impl<B: Backend, N: BackendData> CompressedWriter<B, N> {
     fn new<G: GroupOp<B>>(location: &G, name: &str, is_csr: bool) -> Result<Self> {
         let format = if is_csr { "csr" } else { "csc" };
         let mut group = location.new_group(name)?;
-        group.new_attr("encoding-type", format!("{format}_matrix").as_str())?;
-        group.new_attr("encoding-version", "0.1.0")?;
-        group.new_attr("h5sparse_format", format)?;
+        group.new_json_attrs(&[
+            ("encoding-type", format!("{format}_matrix").into()),
+            ("encoding-version", "0.1.0".into()),
+            ("h5sparse_format", format.into()),
+        ])?;
         Ok(Self {
-            indptr: ExtendableDataset::with_capacity(&group, "indptr", 1000.into())?,
-            indices: ExtendableDataset::with_capacity(&group, "indices", 1000.into())?,
-            data: ExtendableDataset::with_capacity(&group, "data", 1000.into())?,
+            indptr: ExtendableDataset::with_capacity(&group, "indptr", GROWING_ROWS.into())?,
+            indices: IndexWriter::Empty,
+            data: ExtendableDataset::with_capacity(&group, "data", GROWING_ROWS.into())?,
             group,
             is_csr,
             num_outer: 0,
@@ -462,20 +491,14 @@ impl<B: Backend, N: BackendData> CompressedWriter<B, N> {
         self.indptr.extend(0, ArrayView1::from(&self.workspace))?;
         self.nnz += indptr.last().copied().unwrap_or(0);
         self.data.extend(0, ArrayView1::from(data))?;
-        self.workspace.clear();
-        for x in indices {
-            self.workspace
-                .push(x.to_i64().context("sparse index does not fit into i64")?);
-        }
-        self.indices.extend(0, ArrayView1::from(&self.workspace))?;
-        Ok(())
+        self.indices.add(&self.group, inner, indices)
     }
 
     fn finish(mut self) -> Result<DataContainer<B>> {
         self.indptr
             .extend(0, ArrayView1::from(&[i64::try_from(self.nnz)?]))?;
         self.indptr.finish()?;
-        self.indices.finish()?;
+        self.indices.finish(&self.group)?;
         self.data.finish()?;
         let (outer, inner) = (self.num_outer as u64, self.num_inner.unwrap_or(0) as u64);
         let shape = if self.is_csr {

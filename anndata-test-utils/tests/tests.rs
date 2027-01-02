@@ -3,13 +3,15 @@
 use anndata::concat::{JoinType, concat};
 use anndata::data::SelectInfoElem;
 use anndata::reader::MMReader;
-use anndata::{AnnData, AnnDataOp, ArrayElemOp, AxisArraysOp, Backend, Selectable};
+use anndata::{AnnData, AnnDataOp, ArrayData, ArrayElemOp, AxisArraysOp, Backend, Selectable};
 use anndata_hdf5::H5;
 use anndata_test_utils as utils;
 use anndata_test_utils::with_tmp_dir;
 use anndata_zarr::Zarr;
+use anyhow::Context as _;
 use itertools::Itertools as _;
-use sprs::CsMatI;
+use sprs::{CsMatI, TriMatI};
+use std::path::Path;
 
 #[test]
 fn test_basic() {
@@ -33,22 +35,95 @@ fn test_complex_dataframe() {
     });
 }
 
-/// Both read paths, including empty (incl. trailing) rows and a pattern matrix.
+fn read_mtx<B: Backend>(dir: &Path, content: &str, sorted: bool) -> anyhow::Result<ArrayData> {
+    let mtx = dir.join("x.mtx");
+    std::fs::write(&mtx, format!("%%MatrixMarket matrix coordinate {content}"))?;
+    let adata = AnnData::<B>::new(dir.join("x"))?;
+    let reader = MMReader::from_path(&mtx)?;
+    let reader = if sorted { reader.is_sorted() } else { reader };
+    reader.finish(&adata)?;
+    adata.x()?.read()?.context("no `X`")
+}
+
+/// Both read paths, including empty (incl. trailing) rows, symmetric and empty matrices.
 #[test]
 fn test_read_mtx() {
+    fn test<B: Backend>() {
+        type Csr<T> = CsMatI<T, i32, u64>;
+        with_tmp_dir(|dir| {
+            for sorted in [false, true] {
+                let read = |content: &str| read_mtx::<B>(&dir, content, sorted).unwrap();
+                let x = read("pattern general\n4 4 3\n1 2\n1 4\n3 1\n");
+                let expected = Csr::new((4, 4), vec![0, 2, 2, 3, 3], vec![1, 3, 0], vec![1.0; 3]);
+                assert_eq!(Csr::<f64>::try_from(x).unwrap(), expected);
+
+                // Stays an integer, and duplicates are summed.
+                let x = read("integer general\n2 3 4\n1 3 5\n2 1 7\n2 1 1\n2 2 -2\n");
+                let expected = Csr::new((2, 3), vec![0, 1, 3], vec![2, 0, 1], vec![5, 8, -2]);
+                assert_eq!(Csr::<i64>::try_from(x).unwrap(), expected);
+
+                let x = read("real symmetric\n3 3 2\n2 2 0.5\n3 1 2\n");
+                let expected = Csr::new((3, 3), vec![0, 1, 2, 3], vec![2, 1, 0], vec![2., 0.5, 2.]);
+                assert_eq!(Csr::<f64>::try_from(x).unwrap(), expected);
+
+                for (rows, cols) in [(0, 0), (0, 3), (3, 0), (4000, 2)] {
+                    let x = read(&format!("real general\n{rows} {cols} 0\n"));
+                    let expected = Csr::zero((rows, cols)).to_csr();
+                    assert_eq!(Csr::<f64>::try_from(x).unwrap(), expected);
+                }
+
+                for bad in ["real general\n", "real general\n2 2 2\n1 1 1.0\n"] {
+                    assert!(read_mtx::<B>(&dir, bad, sorted).is_err(), "{bad}");
+                }
+            }
+            let unsorted = "real general\n9000 1 2\n9000 1 1\n1 1 1\n";
+            assert!(read_mtx::<B>(&dir, unsorted, false).is_ok());
+            assert!(read_mtx::<B>(&dir, unsorted, true).is_err());
+        });
+    }
+    test::<H5>();
+    test::<Zarr>();
+}
+
+/// Longer than the text and the rows that are read at once.
+#[test]
+fn test_read_long_mtx() {
+    let (rows, cols) = (30_000, 500);
+    let entries: Vec<_> = (0..rows)
+        .filter(|row| !(7000..9500).contains(row) && row % 7 != 0)
+        .flat_map(|row| {
+            (0..40).map(move |i| {
+                (
+                    row,
+                    (row + i * 11) % cols,
+                    f64::from(u32::try_from(row * i).unwrap()) / 8.,
+                )
+            })
+        })
+        .collect();
+    let mut expected = TriMatI::<f64, i32>::new((rows, cols));
+    for (row, col, value) in &entries {
+        expected.add_triplet(*row, *col, *value);
+    }
+    let expected: CsMatI<f64, i32, u64> = expected.to_csr();
+    let content = |by_column: bool| {
+        let mut entries = entries.clone();
+        if by_column {
+            entries.sort_by_key(|x| (x.1, x.0));
+        }
+        let lines = entries
+            .iter()
+            .map(|(row, col, value)| format!("{} {} {value}\n", row + 1, col + 1));
+        let lines: String = lines.collect();
+        format!("real general\n{rows} {cols} {}\n{lines}", entries.len())
+    };
     with_tmp_dir(|dir| {
-        let mtx = dir.join("x.mtx");
-        let body = "%%MatrixMarket matrix coordinate pattern general\n4 4 3\n1 2\n1 4\n3 1\n";
-        std::fs::write(&mtx, body).unwrap();
-        let expected: CsMatI<f64, i64, u64> =
-            CsMatI::new((4, 4), vec![0, 2, 2, 3, 3], vec![1, 3, 0], vec![1.0; 3]);
-        for sorted in [false, true] {
-            let adata = AnnData::<H5>::new(dir.join(format!("{sorted}.h5ad"))).unwrap();
-            let reader = MMReader::from_path(&mtx).unwrap();
-            let reader = if sorted { reader.is_sorted() } else { reader };
-            reader.finish(&adata).unwrap();
-            let x: CsMatI<f64, i64, u64> = adata.x().unwrap().read().unwrap().unwrap();
-            assert_eq!(x, expected, "sorted={sorted}");
+        for (by_column, sorted) in [(false, false), (false, true), (true, false)] {
+            let x = read_mtx::<H5>(&dir, &content(by_column), sorted).unwrap();
+            assert!(
+                CsMatI::<f64, i32, u64>::try_from(x).unwrap() == expected,
+                "by_column={by_column} sorted={sorted}"
+            );
         }
     });
 }
@@ -166,6 +241,27 @@ fn test_iterator() {
     });
 }
 
+/// Rows of a file with names only are kept.
+#[test]
+fn test_concat_without_columns() {
+    use polars::prelude::{Column, DataFrame};
+    with_tmp_dir(|dir| {
+        let [first, second, output] = ["first", "second", "output"]
+            .map(|name| AnnData::<H5>::new(dir.join(name).with_extension("h5ad")).unwrap());
+        let names = ["o1", "o2"].map(String::from).to_vec();
+        first.set_obs_names(names.into()).unwrap();
+        second.set_obs_names(vec!["o3".into()].into()).unwrap();
+        second
+            .set_obs(DataFrame::new(1, vec![Column::new("n".into(), [7_i64])]).unwrap())
+            .unwrap();
+
+        concat::<_, _, String>(&[first, second], JoinType::Outer, None, None, &output).unwrap();
+        let expected = Column::new("n".into(), [None, None, Some(7_i64)]);
+        let obs = output.read_obs().unwrap();
+        assert!(obs.column("n").unwrap().equals_missing(&expected));
+    });
+}
+
 #[test]
 fn test_concat_sparse_outer() {
     with_tmp_dir(|dir| {
@@ -275,6 +371,42 @@ fn test_split_sparse() {
 }
 
 #[test]
+fn test_concat_small() {
+    utils::test_concat_small::<H5>();
+    utils::test_concat_small::<Zarr>();
+}
+
+#[test]
+fn test_refused_changes() {
+    utils::test_refused_changes::<H5>();
+    utils::test_refused_changes::<Zarr>();
+}
+
+#[test]
+fn test_failed_writes() {
+    utils::test_failed_writes::<H5>();
+    utils::test_failed_writes::<Zarr>();
+}
+
+#[test]
+fn test_names_on_demand() {
+    utils::test_names_on_demand::<H5>();
+    utils::test_names_on_demand::<Zarr>();
+}
+
+#[test]
+fn test_unreadable_names() {
+    utils::test_unreadable_names::<H5>();
+    utils::test_unreadable_names::<Zarr>();
+}
+
+#[test]
+fn test_index_column() {
+    utils::test_index_column::<H5>();
+    utils::test_index_column::<Zarr>();
+}
+
+#[test]
 fn test_take_x() {
     utils::test_take_x::<H5>();
     utils::test_take_x::<Zarr>();
@@ -342,14 +474,14 @@ fn test_write_config_reaches_sparse_path() {
         })
     };
 
-    let compressed = file_size(Some(Compression::Zst(5)));
+    let compressed = file_size(Some(Compression::Zst(2)));
     let uncompressed = file_size(None);
 
     // Restore the default for any other test sharing this thread.
     set_default_write_config(WriteConfig::default());
     assert_eq!(
         get_default_write_config().compression,
-        Some(Compression::Zst(5))
+        Some(Compression::Auto)
     );
 
     assert!(

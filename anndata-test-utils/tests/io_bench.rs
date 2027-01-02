@@ -63,7 +63,7 @@ fn bench_h5ad_io() {
         csr.nnz()
     );
 
-    run_case("zstd-5 (default)", Some(Compression::Zst(5)), &csr);
+    run_case("zstd-2 (default)", Some(Compression::Zst(2)), &csr);
     run_case("gzip-5", Some(Compression::Gzip(5)), &csr);
     run_case("uncompressed", None, &csr);
 

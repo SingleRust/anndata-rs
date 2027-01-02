@@ -49,6 +49,13 @@ impl Readable for Mapping {
 }
 
 impl Writable for Mapping {
+    fn check<B: Backend>(&self) -> Result<()> {
+        self.0.iter().try_for_each(|(name, x)| {
+            B::check_name(name)?;
+            x.check::<B>()
+        })
+    }
+
     fn write<B: Backend, G: GroupOp<B>>(
         &self,
         location: &G,

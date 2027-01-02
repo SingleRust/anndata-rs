@@ -69,7 +69,47 @@ x = adata.X[:]
 mem = adata.to_memory(partial=["X", "obs", "var"])
 ```
 
-Current Python bindings are centered on backed HDF5/`.h5ad` workflows. Use the Rust API directly for the full set of Rust backend features, including object-store Zarr workflows.
+Zarr stores work the same way, on disk and in object stores. Credentials, region and endpoint are read from the `AWS_*` environment variables.
+
+```python
+adata = ad.read("s3://bucket/data.zarr", backed="r")
+adata.write("data.zarr")
+```
+
+`https://` works too, read-only. If the server cannot list files, the store needs consolidated metadata (`zarr.consolidate_metadata`).
+
+## Changing files
+
+A change replaces an element as a whole. If it fails, because the disk is full or the program is killed, the old data stays:
+
+- `.h5ad`: what is needed to finish a change is kept in a small journal next to the file, `<name>.h5ad.anndata-journal`, which is deleted at the end. If it is still there after a crash, open the file once with `anndata_rs` for writing. Until then, other programs cannot open the file.
+- Zarr: new data is written next to the old one, and then swapped with it. In object stores, the copy at the end is not atomic. An interrupted one is finished the next time the store is opened for writing.
+
+Keeping the old data means that large arrays in `.h5ad` files are written twice. The following is faster, but if a write fails, the array that was being replaced is gone (nothing else is):
+
+```python
+anndata_rs.set_write_options({"keep_old": False})
+```
+
+This covers crashes of the program, not power cuts: writes do not wait for the disk.
+
+## Compression
+
+New data is compressed. How can be set for `.h5ad` and Zarr:
+
+```python
+from anndata_rs import Compression, set_write_options
+
+set_write_options({"compression": Compression.lz4()})
+```
+
+| | |
+|---|---|
+| `Compression.auto()` | The default: `zstd` with a fast level |
+| `Compression.lz4()` | Faster to write, mostly with few cores or without `keep_old`. Files are up to 50% larger |
+| `Compression.zstd(level)` | Levels 1 to 22. From 9 on, writing takes several times as long, for files that are about 5% smaller |
+| `Compression.gzip(level)` | Levels 1 to 9. Several times as slow, but every program can read such `.h5ad` files without a plugin |
+| `None` | Not compressed. Files are several times as large |
 
 ## Installation
 
@@ -79,9 +119,9 @@ Add the crates you need to `Cargo.toml`:
 
 ```toml
 [dependencies]
-anndata = "0.8"
-anndata-hdf5 = "0.5" # HDF5/.h5ad support
-anndata-zarr = "0.2" # Zarr support
+anndata = "0.12"
+anndata-hdf5 = "0.7" # HDF5/.h5ad support
+anndata-zarr = "0.4" # Zarr support
 ```
 
 ### Python from source

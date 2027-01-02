@@ -611,6 +611,29 @@ impl<'a> SelectInfoElemBounds<'a> {
         self.iter().collect()
     }
 
+    /// Returns the selected indices as ranges, in the same order.
+    #[must_use]
+    pub fn to_ranges(&self) -> Vec<Range<usize>> {
+        if let Self::Slice(slice) = self
+            && slice.step == 1
+        {
+            let range = slice.start..slice.end;
+            return if range.is_empty() {
+                vec![]
+            } else {
+                vec![range]
+            };
+        }
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        for i in self {
+            match ranges.last_mut() {
+                Some(last) if last.end == i => last.end += 1,
+                _ => ranges.push(i..i + 1),
+            }
+        }
+        ranges
+    }
+
     /// Returns an iterator over the indices represented by the selection element.
     #[must_use]
     pub fn iter(&self) -> SelectInfoElemBoundsIter<'a> {

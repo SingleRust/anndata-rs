@@ -3,6 +3,7 @@ import uuid
 from pathlib import Path
 
 import anndata as ad
+import hdf5plugin
 import numpy as np
 import pandas as pd
 import polars as pl
@@ -14,7 +15,10 @@ from scipy.sparse import csc_matrix, csr_matrix
 
 from anndata_rs import AnnData, AnnDataSet, read
 
-BACKENDS = ["hdf5"]
+# h5py needs the Blosc filter to read what the HDF5 backend writes (importing already does this)
+hdf5plugin.register()
+
+BACKENDS = ["hdf5", "zarr"]
 
 
 def h5ad(dir=Path("./")):
@@ -299,3 +303,77 @@ def test_noncanonical_csr(tmp_path, backend):
     np.testing.assert_array_equal(adata.X[:].toarray(), [[2], [1]])
     with pytest.raises(ValueError):
         adata.X = csc_matrix(([1, 2], [0, 0], [0, 2]), (1, 1))
+
+
+@pytest.mark.parametrize("name", ["a.h5ad", "a.zarr"])
+def test_refused_changes(tmp_path, name):
+    path, x = tmp_path / name, np.arange(6).reshape(3, 2)
+    names = ["x", "y", "z"]
+    adata = AnnData(X=x, obs=dict(a=[1, 2, 3]), filename=path)
+    adata.obs_names = names
+    adata.obsm["o"] = x
+    adata.uns["u"] = "text"
+    adata.close()
+
+    def check(adata):
+        np.testing.assert_array_equal(adata.X[:], x)
+        np.testing.assert_array_equal(adata.obsm["o"], x)
+        assert (adata.obs_names, adata.uns["u"]) == (names, "text")
+        assert adata.obs[:].to_dict(as_series=False) == dict(a=[1, 2, 3])
+        assert (list(adata.obsm.keys()), list(adata.uns.keys())) == (["o"], ["u"])
+
+    adata = read(path, backed="r")
+    for change in [
+        lambda: setattr(adata, "X", x + 1),
+        lambda: setattr(adata, "X", None),
+        lambda: setattr(adata, "obs", pl.DataFrame(dict(b=[1, 2, 3]))),
+        lambda: setattr(adata, "obs", None),
+        lambda: setattr(adata, "obs_names", ["1", "2", "3"]),
+        lambda: adata.obs.__setitem__("a", np.zeros(3)),
+        lambda: adata.obsm.__setitem__("o", x + 1),
+        lambda: adata.uns.__setitem__("u", 1),
+        lambda: adata.subset([0]),
+    ]:
+        with pytest.raises(Exception, match="read-only"):
+            change()
+        check(adata)
+    adata.close()
+
+    # Types that can't be stored
+    dates = pl.DataFrame(dict(a=[1, 2, 3], date=[pd.Timestamp(2026, 1, 1)] * 3))
+    adata = read(path, backed="r+")
+    for change in [
+        lambda: setattr(adata, "obs", dates),
+        lambda: adata.obsm.__setitem__("o", dates),
+        lambda: adata.obsm.__setitem__("new", dates),
+        lambda: adata.uns.__setitem__("u", dates),
+        lambda: adata.uns.__setitem__("new", dates),
+        lambda: adata.uns.__setitem__("new", dict(a=dates)),
+    ]:
+        with pytest.raises(Exception, match="column 'date' has an unsupported"):
+            change()
+        check(adata)
+    adata.close()
+    check(read(path, backed="r"))
+
+
+@pytest.mark.parametrize("name", ["a.h5ad", "a.zarr"])
+def test_index_column(tmp_path, name):
+    path, table = tmp_path / name, pl.DataFrame(dict(index=[3, 4], a=[1, 2]))
+    adata = AnnData(X=np.ones((2, 1)), filename=path)
+    for _ in range(2):
+        adata.obs = table
+        adata.obs_names = ["x", "y"]
+        adata.obsm["o"] = table
+        adata.uns["u"] = table
+    adata.close()
+    adata = read(path, backed="r")
+    assert adata.obs_names == ["x", "y"]
+    assert adata.obs[:].equals(table)
+    assert adata.obsm["o"].equals(table)
+    adata.close()
+    # With Python, unless its zarr is too old
+    adata = read(path, backed=None)
+    assert list(adata.obs_names) == list(adata.obsm["o"].index) == ["x", "y"]
+    for found in [adata.obs, adata.obsm["o"], adata.uns["u"]]:
+        assert found.to_dict("list") == table.to_dict(as_series=False)

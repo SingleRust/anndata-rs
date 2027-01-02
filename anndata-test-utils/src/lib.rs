@@ -8,16 +8,17 @@ use anndata::backend::{
     get_default_write_config, set_default_write_config,
 };
 use anndata::concat::{JoinType, concat};
-use anndata::data::{DataFrameIndex, DynIndSparseMatrix, DynSparseMatrix, SelectInfoElem};
+use anndata::data::{DataFrameIndex, DynIndSparseMatrix, DynSparseMatrix, Mapping, SelectInfoElem};
 use anndata::{
     AnnData, AnnDataOp, AnnDataSet, ArrayData, ArrayElemOp, AxisArraysOp, Backend, Data,
     DataFrameElem, ElemCollectionOp, data::CsrNonCanonical,
 };
 use itertools::Itertools as _;
-use ndarray::{Array, Array2};
+use ndarray::{Array, Array2, array};
 use ndarray_rand::RandomExt;
 use ndarray_rand::rand_distr::Uniform;
 use polars::df;
+use polars::prelude::{DataFrame, IntoLazy, NULL, lit};
 use proptest::prelude::*;
 use sprs::{CsMatI, TriMatI};
 use std::collections::HashMap;
@@ -47,17 +48,15 @@ pub fn test_basic<B: Backend>() {
         let ann2 = AnnData::<B>::new(dir.join("test2")).unwrap();
         ann2.close().unwrap();
         // A file without `uns` reads it as empty. Adding creates it, or reports the write error
-        // in a read-only file (Zarr has no read-only mode).
+        // in a read-only file.
         let ann2 = AnnData::<B>::open(B::open(dir.join("test2")).unwrap()).unwrap();
         assert_eq!(ann2.uns().unwrap().keys().unwrap(), [] as [String; 0]);
-        let added = ann2.uns().unwrap().add("a", 1);
-        if B::NAME == "hdf5" {
-            let err = added.unwrap_err();
-            assert!(!err.to_string().contains("empty slot"), "{err:?}");
-        } else {
-            added.unwrap();
-            assert_eq!(ann2.uns().unwrap().keys().unwrap(), ["a"]);
-        }
+        let err = ann2.uns().unwrap().add("a", 1).unwrap_err();
+        assert!(!err.to_string().contains("empty slot"), "{err:?}");
+        ann2.close().unwrap();
+        let ann2 = AnnData::<B>::open(B::open_rw(dir.join("test2")).unwrap()).unwrap();
+        ann2.uns().unwrap().add("a", 1).unwrap();
+        assert_eq!(ann2.uns().unwrap().keys().unwrap(), ["a"]);
 
         // A collection held past `close` does not write to the file
         let ann3 = AnnData::<B>::new(dir.join("test3")).unwrap();
@@ -551,9 +550,11 @@ pub fn test_corrupt_sparse_full_read<B: Backend>() {
                     .read::<CsMatI<i64, i32, u64>>()
                     .map(|_| ())
             });
-            assert!(
-                result.is_err(),
-                "corrupt sparse fixture should fail: {name}"
+            // There is no type for unsorted CSC, so reading sorts it
+            assert_eq!(
+                result.is_ok(),
+                name == "csc_unsorted_indices",
+                "{name}: {result:?}"
             );
 
             // `ArrayData` falls back to non-canonical CSR, which may only have unsorted indices
@@ -561,7 +562,7 @@ pub fn test_corrupt_sparse_full_read<B: Backend>() {
                 .and_then(|adata| adata.x().unwrap().read::<ArrayData>().map(|_| ()));
             assert_eq!(
                 result.is_ok(),
-                name == "csr_unsorted_indices",
+                name.ends_with("_unsorted_indices"),
                 "{name}: {result:?}"
             );
         }
@@ -799,7 +800,8 @@ pub fn test_dataframe_index<B: Backend>() {
             .unwrap()
             .inner()
             .unwrap()
-            .index
+            .index()
+            .unwrap()
             .clone()
     }
 
@@ -867,6 +869,392 @@ pub fn test_concat<B: Backend>() {
             let out = AnnData::<B>::new(&output).unwrap();
             concat::<_, _, String>(&adatas, JoinType::Outer, None, None, &out).unwrap();
         });
+    });
+}
+
+/// Without names, and without shared columns.
+#[allow(clippy::missing_panics_doc)]
+pub fn test_concat_small<B: Backend>() {
+    with_tmp_dir(|dir| {
+        let create = |name: &str, x: Array2<i32>, vars: &[&str]| {
+            let adata = AnnData::<B>::new(dir.join(name)).unwrap();
+            adata.set_x(x).unwrap();
+            if !vars.is_empty() {
+                let names = vars.iter().map(ToString::to_string).collect();
+                adata.set_var_names(names).unwrap();
+            }
+            adata
+        };
+        let join = |name: &str, adatas: &[AnnData<B>], join| {
+            let out = AnnData::<B>::new(dir.join(name)).unwrap();
+            concat::<_, _, String>(adatas, join, None, None, &out).unwrap();
+            out.close().unwrap();
+            AnnData::<B>::open(B::open(dir.join(name)).unwrap()).unwrap()
+        };
+        let read = |adata: &AnnData<B>| adata.x().unwrap().read::<Array2<i32>>().unwrap().unwrap();
+
+        let adatas = [
+            create("a", array![[1, 2], [3, 4]], &[]),
+            create("b", array![[5, 6, 7]], &[]),
+        ];
+        let out = join("out1", &adatas, JoinType::Inner);
+        assert_eq!(read(&out), array![[1, 2], [3, 4], [5, 6]]);
+        assert_eq!(out.obs_names().unwrap().into_vec(), ["0", "1", "0"]);
+        assert_eq!(out.var_names().unwrap().into_vec(), ["0", "1"]);
+        let out = join("out2", &adatas, JoinType::Outer);
+        assert_eq!(read(&out), array![[1, 2, 0], [3, 4, 0], [5, 6, 7]]);
+
+        let adatas = [
+            create("c", array![[1, 2], [3, 4]], &["a", "b"]),
+            create("d", array![[5, 6]], &["c", "d"]),
+        ];
+        let out = join("out3", &adatas, JoinType::Inner);
+        assert_eq!(read(&out).dim(), (3, 0));
+        assert_eq!((out.n_obs().unwrap(), out.n_vars().unwrap()), (3, 0));
+    });
+}
+
+/// A change that is refused must not change or delete anything.
+#[allow(clippy::missing_panics_doc)]
+pub fn test_refused_changes<B: Backend>() {
+    with_tmp_dir(|dir| {
+        let path = dir.join("test");
+        let x = array![[1, 2], [3, 4], [5, 6]];
+        let table = df!("a" => [1, 2, 3], "b" => ["x", "y", "z"]).unwrap();
+        let names = |start: &str| {
+            (0..3)
+                .map(|i| format!("{start}{i}"))
+                .collect::<DataFrameIndex>()
+        };
+        let adata = AnnData::<B>::new(&path).unwrap();
+        adata.set_x(&x).unwrap();
+        adata.set_obs_names(names("c")).unwrap();
+        adata.set_obs(table.clone()).unwrap();
+        for name in ["x", "table"] {
+            adata.obsm().unwrap().add(name, table.clone()).unwrap();
+            adata.uns().unwrap().add(name, table.clone()).unwrap();
+        }
+        adata.obsm().unwrap().add("x", &x).unwrap();
+        adata.close().unwrap();
+
+        let check = |adata: &AnnData<B>| {
+            assert_eq!(
+                adata.x().unwrap().read::<Array2<i32>>().unwrap().unwrap(),
+                x
+            );
+            assert_eq!(adata.obs_names().unwrap(), names("c"));
+            assert_eq!(adata.read_obs().unwrap(), table);
+            let (obsm, uns) = (adata.obsm().unwrap(), adata.uns().unwrap());
+            for keys in [obsm.keys().unwrap(), uns.keys().unwrap()] {
+                assert_eq!(keys.into_iter().sorted().collect_vec(), ["table", "x"]);
+            }
+            assert_eq!(obsm.get_item::<Array2<i32>>("x").unwrap().unwrap(), x);
+            assert_eq!(obsm.get_item::<DataFrame>("table").unwrap().unwrap(), table);
+            assert_eq!(uns.get_item::<DataFrame>("table").unwrap().unwrap(), table);
+        };
+
+        let adata = AnnData::<B>::open(B::open(&path).unwrap()).unwrap();
+        let (obsm, uns) = (adata.obsm().unwrap(), adata.uns().unwrap());
+        let rows = [(0..1).into(), SelectInfoElem::full()];
+        let results = [
+            adata.set_x(&x + 1),
+            adata.set_x_from_iter(std::iter::once(&x + 1)),
+            adata.del_x(),
+            adata.set_obs(df!("c" => [1, 2, 3]).unwrap()),
+            adata.set_obs_names(names("d")),
+            adata.del_obs(),
+            obsm.add("x", &x + 1),
+            obsm.add_iter("x", std::iter::once(&x + 1)),
+            obsm.add("new", &x),
+            obsm.remove("x"),
+            adata.del_obsm(),
+            uns.add("x", 1),
+            uns.remove("x"),
+            adata.subset(rows),
+        ];
+        for (i, result) in results.into_iter().enumerate() {
+            assert!(result.is_err(), "change {i}");
+        }
+        check(&adata);
+        adata.close().unwrap();
+
+        // Types that can't be stored
+        let bad = df!("b" => [1, 2, 3], "c" => [None::<i32>; 3]).unwrap();
+        let bad = bad
+            .lazy()
+            .with_column(lit(NULL).alias("c"))
+            .collect()
+            .unwrap();
+        let adata = AnnData::<B>::open(B::open_rw(&path).unwrap()).unwrap();
+        let (obsm, uns) = (adata.obsm().unwrap(), adata.uns().unwrap());
+        let nested = Mapping::from(HashMap::from([("a".to_owned(), Data::from(bad.clone()))]));
+        assert!(adata.set_obs(bad.clone()).is_err());
+        for name in ["table", "new"] {
+            assert!(obsm.add(name, bad.clone()).is_err());
+            assert!(uns.add(name, bad.clone()).is_err());
+            assert!(uns.add(name, nested.clone()).is_err());
+        }
+        check(&adata);
+        adata.close().unwrap();
+        check(&AnnData::<B>::open(B::open(&path).unwrap()).unwrap());
+    });
+}
+
+/// All names of files and folders below `dir`.
+fn list_files(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for x in std::fs::read_dir(dir).unwrap() {
+        let x = x.unwrap();
+        out.push(x.file_name().into_string().unwrap());
+        if x.path().is_dir() {
+            out.extend(list_files(&x.path()));
+        }
+    }
+    out
+}
+
+/// What is there stays if the source of new data fails.
+#[allow(clippy::missing_panics_doc)]
+pub fn test_failed_writes<B: Backend>() {
+    with_tmp_dir(|dir| {
+        let path = dir.join("test");
+        let x = Array2::from_shape_fn((40, 3), |(i, j)| i32::try_from(i * j).unwrap());
+        let other = rand_csr::<i32>(40, 3, 20, 1, 9);
+        let table = df!("a" => (0..40).collect_vec()).unwrap();
+        let adata = AnnData::<B>::new(&path).unwrap();
+        adata.set_x(&x).unwrap();
+        adata.set_obs(table.clone()).unwrap();
+        adata.obsm().unwrap().add("x", &x).unwrap();
+        adata.obsm().unwrap().add("table", table.clone()).unwrap();
+        adata.layers().unwrap().add("x", &x).unwrap();
+        adata.close().unwrap();
+
+        let check = |adata: &AnnData<B>| {
+            let is_x = |found: Option<Array2<i32>>| assert_eq!(found.unwrap(), x);
+            is_x(adata.x().unwrap().read().unwrap());
+            let (obsm, layers) = (adata.obsm().unwrap(), adata.layers().unwrap());
+            is_x(obsm.get_item("x").unwrap());
+            is_x(layers.get_item("x").unwrap());
+            assert_eq!(obsm.get_item::<DataFrame>("table").unwrap().unwrap(), table);
+            assert_eq!(
+                (obsm.keys().unwrap().len(), adata.n_obs().unwrap()),
+                (2, 40)
+            );
+            assert_eq!(adata.read_obs().unwrap(), table);
+        };
+        let files = || list_files(&dir).into_iter().sorted().collect_vec();
+        let old = files();
+        for cache in [false, true] {
+            let adata = AnnData::<B>::open(B::open_rw(&path).unwrap()).unwrap();
+            if cache {
+                adata.x().unwrap().inner().unwrap().enable_cache();
+            }
+            check(&adata);
+            let (obsm, layers) = (adata.obsm().unwrap(), adata.layers().unwrap());
+            // The second chunk is of another type, or there are too many rows
+            let dense = ArrayData::from(&x + 1);
+            let mixed = [dense.clone(), other.clone().into()];
+            let long = [dense.clone(), dense.clone()];
+            for chunks in [&mixed, &long] {
+                let chunks = || chunks.clone().into_iter();
+                assert!(adata.set_x_from_iter(chunks()).is_err());
+                for name in ["x", "table", "new"] {
+                    assert!(obsm.add_iter(name, chunks()).is_err());
+                    assert!(layers.add_iter(name, chunks()).is_err());
+                }
+            }
+            assert!(
+                adata
+                    .set_x_from_iter(std::iter::empty::<ArrayData>())
+                    .is_err()
+            );
+            assert!(obsm.add("x", ArrayData::from(array![[1], [2]])).is_err());
+            let rows: SelectInfoElem = vec![3, 40].into();
+            assert!(adata.subset([rows, SelectInfoElem::full()]).is_err());
+            check(&adata);
+            adata.close().unwrap();
+            check(&AnnData::<B>::open(B::open(&path).unwrap()).unwrap());
+            assert_eq!(files(), old);
+        }
+
+        // They work after an error, and all references see the new data
+        let adata = AnnData::<B>::open(B::open_rw(&path).unwrap()).unwrap();
+        let (elem, obsm) = (adata.x().unwrap(), adata.obsm().unwrap());
+        elem.inner().unwrap().enable_cache();
+        assert_eq!(elem.read::<Array2<i32>>().unwrap().unwrap(), x);
+        let parts = || [&x + 1, &x + 2].map(|x| x.slice_move(ndarray::s![..20, ..]));
+        adata.set_x_from_iter(parts().into_iter()).unwrap();
+        obsm.add_iter("x", parts().into_iter()).unwrap();
+        obsm.add_iter("table", parts().into_iter()).unwrap();
+        let [a, b] = parts();
+        let new = ndarray::concatenate![ndarray::Axis(0), a, b];
+        assert_eq!(elem.read::<Array2<i32>>().unwrap().unwrap(), new);
+        adata.close().unwrap();
+        let adata = AnnData::<B>::open(B::open(&path).unwrap()).unwrap();
+        for name in ["x", "table"] {
+            let found = adata.obsm().unwrap().get_item::<Array2<i32>>(name);
+            assert_eq!(found.unwrap().unwrap(), new);
+        }
+
+        // Whole files: `write` fails, as the output is a folder with other files
+        let out = dir.join("out");
+        adata.write::<B, _>(&out, None, None).unwrap();
+        adata.write::<B, _>(&out, None, Some(7)).unwrap();
+        let rows = [SelectInfoElem::from(0..5), SelectInfoElem::full()];
+        adata.write_select::<B, _, _>(&rows, &out).unwrap();
+        let bad_rows = [SelectInfoElem::from(vec![40]), SelectInfoElem::full()];
+        assert!(adata.write_select::<B, _, _>(&bad_rows, &out).is_err());
+        let found = AnnData::<B>::open(B::open(&out).unwrap()).unwrap();
+        assert_eq!(found.n_obs().unwrap(), 5);
+        found.close().unwrap();
+        assert!(
+            !files()
+                .iter()
+                .any(|x| x.contains(".partial") || x.contains(".old"))
+        );
+        let other = dir.join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("a.txt"), "a").unwrap();
+        assert!(adata.write::<B, _>(&other, None, None).is_err());
+        assert_eq!(list_files(&other), ["a.txt"]);
+    });
+}
+
+/// Columns can have the name that the row names are stored under.
+#[allow(clippy::missing_panics_doc)]
+pub fn test_index_column<B: Backend>() {
+    with_tmp_dir(|dir| {
+        let path = dir.join("test");
+        let names: DataFrameIndex = ["x", "y"].into_iter().map(String::from).collect();
+        let tables = [
+            df!("a" => [1, 2]).unwrap(),
+            df!("index" => [3, 4], "a" => [1, 2]).unwrap(),
+            df!("_index" => [5, 6]).unwrap(),
+            df!("_index" => [5, 6], "index" => ["3", "4"]).unwrap(),
+        ];
+        for (first, second) in tables.iter().cartesian_product(&tables) {
+            let adata = AnnData::<B>::new(&path).unwrap();
+            // Writes a placeholder for `obs`
+            adata.set_x(array![[1], [2]]).unwrap();
+            for table in [first, second] {
+                adata.set_obs(table.clone()).unwrap();
+                adata.set_obs_names(names.clone()).unwrap();
+                adata.obsm().unwrap().add("a", table.clone()).unwrap();
+                adata.uns().unwrap().add("a", table.clone()).unwrap();
+            }
+            adata.close().unwrap();
+            let adata = AnnData::<B>::open(B::open(&path).unwrap()).unwrap();
+            assert_eq!(adata.obs_names().unwrap(), names);
+            assert_eq!(&adata.read_obs().unwrap(), second);
+            let obsm: DataFrame = adata.obsm().unwrap().get_item("a").unwrap().unwrap();
+            let uns: DataFrame = adata.uns().unwrap().get_item("a").unwrap().unwrap();
+            assert_eq!((&obsm, &uns), (second, second));
+        }
+    });
+}
+
+fn to_names(names: &str) -> DataFrameIndex {
+    names.chars().map(String::from).collect()
+}
+
+/// `obs_names` are x, y and z, `var_names` are g and h.
+fn create_with_names<B: Backend>(path: &Path, x: &Array2<i32>) {
+    let adata = AnnData::<B>::new(path).unwrap();
+    adata.set_x(x).unwrap();
+    adata.set_obs(df!("a" => [1, 2, 3]).unwrap()).unwrap();
+    adata.set_obs_names(to_names("xyz")).unwrap();
+    adata.set_var_names(to_names("gh")).unwrap();
+    let table = df!("b" => [4, 5, 6]).unwrap();
+    adata.obsm().unwrap().add("table", table).unwrap();
+    adata.close().unwrap();
+}
+
+/// Names are read when needed, which can be after a change.
+#[allow(clippy::missing_panics_doc)]
+pub fn test_names_on_demand<B: Backend>() {
+    type Change<B> = fn(&AnnData<B>) -> anyhow::Result<()>;
+    // With the names of `obs` and `var` after it
+    let changes: [(Change<B>, &str, &str); 9] = [
+        (|_| Ok(()), "xyz", "gh"),
+        (|x| x.set_obs(df!("b" => ["1", "2", "3"])?), "xyz", "gh"),
+        // Names are stored under "index", so they have to move
+        (|x| x.set_obs(df!("index" => [1, 2, 3])?), "xyz", "gh"),
+        (|x| x.set_var(df!("index" => [1, 2])?), "xyz", "gh"),
+        (
+            |x| x.subset([vec![2, 0].into(), SelectInfoElem::full()]),
+            "zx",
+            "gh",
+        ),
+        (
+            |x| x.subset([SelectInfoElem::full(), vec![1].into()]),
+            "xyz",
+            "h",
+        ),
+        (|x| x.set_obs_names(to_names("uvw")), "uvw", "gh"),
+        (|x| x.set_var_names(to_names("kl")), "xyz", "kl"),
+        (AnnDataOp::del_obs, "", "gh"),
+    ];
+    with_tmp_dir(|dir| {
+        let path = dir.join("test");
+        let open = || AnnData::<B>::open(B::open_rw(&path).unwrap()).unwrap();
+        for ((change, obs, var), is_read) in changes.iter().cartesian_product([false, true]) {
+            create_with_names::<B>(&path, &array![[1, 2], [3, 4], [5, 6]]);
+            let adata = open();
+            if is_read {
+                assert_eq!(adata.obs_names().unwrap(), to_names("xyz"));
+                assert_eq!(adata.var_names().unwrap(), to_names("gh"));
+            }
+            change(&adata).unwrap();
+            for adata in [adata, open()] {
+                let found = [adata.obs_names(), adata.var_names()].map(|x| x.unwrap().into_vec());
+                assert_eq!(found, [obs, var].map(|x| to_names(x).into_vec()));
+                if let Some(name) = found[0].last() {
+                    let position = adata.obs_ix([name.as_str()]).unwrap();
+                    assert_eq!(position, [obs.len() - 1]);
+                }
+                adata.close().unwrap();
+            }
+        }
+    });
+}
+
+/// Names that cannot be read do not matter for the rest.
+#[allow(clippy::missing_panics_doc)]
+pub fn test_unreadable_names<B: Backend>() {
+    type Damage<B> = fn(&mut DataContainer<B>) -> anyhow::Result<()>;
+    let damages: [(Damage<B>, &str); 2] = [
+        (|x| x.new_attr("index_type", "bad"), "Unknown index type"),
+        (
+            |x| {
+                x.new_attr("index_type", "range")?;
+                x.new_attr("start", 0)?;
+                x.new_attr("end", 5)
+            },
+            "has 3 rows, but 5 names",
+        ),
+    ];
+    with_tmp_dir(|dir| {
+        let path = dir.join("test");
+        let x = array![[1, 2], [3, 4], [5, 6]];
+        for (damage, message) in damages {
+            create_with_names::<B>(&path, &x);
+            let store = B::open_rw(&path).unwrap();
+            let obs = store.open_group("obs").unwrap();
+            let mut names = DataContainer::<B>::open(&obs, "index").unwrap();
+            damage(&mut names).unwrap();
+            drop((names, obs));
+            store.close().unwrap();
+
+            let adata = AnnData::<B>::open(B::open(&path).unwrap()).unwrap();
+            assert_eq!(adata.n_obs().unwrap(), 3);
+            let found = adata.x().unwrap().read::<Array2<i32>>();
+            assert_eq!(found.unwrap().unwrap(), x);
+            assert_eq!(adata.read_obs().unwrap(), df!("a" => [1, 2, 3]).unwrap());
+            let error = adata.obs_names().unwrap_err().to_string();
+            assert!(error.contains(message), "{error}");
+            assert!(adata.obs_ix(["x"]).is_err());
+            adata.close().unwrap();
+        }
     });
 }
 

@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 
-use crate::backend::{AttributeOp, Backend, DataContainer, DataType, GroupOp};
+use crate::backend::{AttributeOp, Backend, DataContainer, DataType, Draft, GroupOp};
 use crate::data::{
     array::DynScalar,
     array::slice::{SelectInfoBounds, SelectInfoElem, Shape},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use ndarray::ArrayD;
 use serde_json::Value;
 
@@ -35,15 +35,19 @@ impl MetaData {
         }
     }
 
+    pub(crate) fn insert(&mut self, name: &str, value: Value) {
+        let metadata = self.metadata.get_or_insert_default();
+        metadata.insert(name.to_owned(), value);
+    }
+
     pub(crate) fn save<B: Backend, A: AttributeOp<B>>(self, loc: &mut A) -> Result<()> {
-        loc.new_attr("encoding-type", self.encoding_type)?;
-        loc.new_attr("encoding-version", self.version)?;
-        if let Some(metadata) = self.metadata {
-            for (key, value) in metadata {
-                loc.new_attr(&key, value)?;
-            }
-        }
-        Ok(())
+        let mut attrs = vec![
+            ("encoding-type", self.encoding_type.into()),
+            ("encoding-version", self.version.into()),
+        ];
+        let metadata = self.metadata.unwrap_or_default();
+        attrs.extend(metadata.iter().map(|(k, v)| (k.as_str(), v.clone())));
+        loc.new_json_attrs(&attrs)
     }
 }
 
@@ -91,6 +95,15 @@ pub trait Readable: Element {
 
 /// Write data to a backend
 pub trait Writable: Element {
+    /// Whether the data can be written. Called before existing data is replaced.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the data has parts with unsupported types or names.
+    fn check<B: Backend>(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Write the data as `name` in `location`.
     ///
     /// # Errors
@@ -102,23 +115,14 @@ pub trait Writable: Element {
         name: &str,
     ) -> Result<DataContainer<B>>;
 
-    /// Overwrite the data in the container. The default implementation deletes the
-    /// container and creates a new one. The data is then written to the new container.
-    /// Specialized implementations may choose to overwrite the data in place.
+    /// Write the data to `draft`, to replace `old`. Parts of `old` can be kept.
     ///
     /// # Errors
     ///
-    /// Returns an error if the container is the root group, its path is not valid UTF-8, or the backend fails to delete or write.
-    fn overwrite<B: Backend>(&self, container: DataContainer<B>) -> Result<DataContainer<B>> {
-        let file = container.store()?;
-        let path = container.path();
-        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-            bail!("cannot overwrite the root group");
-        };
-        let group = file.open_group(parent.to_str().context("non-UTF-8 path")?)?;
-        let name = name.to_str().context("non-UTF-8 path")?;
-        group.delete(name)?;
-        self.write(&group, name)
+    /// Returns an error if `old` is the root group, or the backend fails to write.
+    fn stage<B: Backend>(&self, draft: &mut Draft<B>, old: &DataContainer<B>) -> Result<()> {
+        let (group, name) = draft.replace(&old.path(), None)?;
+        self.write(group, &name).map(drop)
     }
 }
 
@@ -126,12 +130,20 @@ impl<T> Writable for &T
 where
     T: Writable,
 {
+    fn check<B: Backend>(&self) -> Result<()> {
+        (*self).check::<B>()
+    }
+
     fn write<B: Backend, G: GroupOp<B>>(
         &self,
         location: &G,
         name: &str,
     ) -> Result<DataContainer<B>> {
         (*self).write(location, name)
+    }
+
+    fn stage<B: Backend>(&self, draft: &mut Draft<B>, old: &DataContainer<B>) -> Result<()> {
+        (*self).stage(draft, old)
     }
 }
 

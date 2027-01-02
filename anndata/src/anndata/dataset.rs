@@ -144,12 +144,30 @@ impl<B: Backend> AnnDataSet<B> {
         S: ToString,
         P: AsRef<Path>,
     {
-        let mut adatas = data.into_iter().peekable();
+        let adatas = data.into_iter().map(|(key, x)| (key.to_string(), x));
+        Self::from_open(&mut adatas.collect(), filename, add_key, use_absolute_path)
+    }
+
+    /// Like [`Self::new`], but if this fails, `adatas` still has the objects.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::new`].
+    pub fn from_open(
+        adatas: &mut Vec<(String, AnnData<B>)>,
+        filename: impl AsRef<Path>,
+        add_key: &str,
+        use_absolute_path: bool,
+    ) -> Result<Self> {
+        for (_, adata) in &*adatas {
+            utils::check_output(&adata.filename(), filename.as_ref())?;
+        }
         let mut annotation = AnnData::new(filename)?;
 
         // Set VAR.
-        let var_names = adatas.peek().context("no AnnData objects")?.1.var_names()?;
-        let n_vars = var_names.len();
+        let first = &adatas.first().context("no AnnData objects")?.1;
+        let var_names = first.var_names()?;
+        let n_vars = first.n_vars()?;
         annotation.n_vars = Dim::new(n_vars);
         if !var_names.is_empty() {
             annotation.set_var_names(var_names.clone())?;
@@ -157,7 +175,6 @@ impl<B: Backend> AnnDataSet<B> {
 
         let mut n_obs = 0;
         let mut file_keys = Vec::new();
-        let mut files = Vec::new();
         let mut add_keys = Vec::new();
         let mut xs = Vec::new();
         let mut obs_names = Vec::new();
@@ -165,7 +182,7 @@ impl<B: Backend> AnnDataSet<B> {
         let mut obsm = Vec::new();
         let mut uns = Vec::new();
 
-        for (key, adata) in adatas {
+        for (key, adata) in &*adatas {
             ensure!(
                 adata.var_names()? == var_names,
                 "var_names mismatch when stacking AnnData objects"
@@ -181,9 +198,8 @@ impl<B: Backend> AnnDataSet<B> {
             obsm.push(adata.obsm.clone());
             uns.push(adata.uns.clone());
 
-            add_keys.extend(vec![key.to_string(); adata.n_obs()?]);
-            file_keys.push(key.to_string());
-            files.push(adata.file);
+            add_keys.extend(vec![key.clone(); adata.n_obs()?]);
+            file_keys.push(key.clone());
         }
 
         // Set OBS.
@@ -192,13 +208,14 @@ impl<B: Backend> AnnDataSet<B> {
             annotation.set_obs_names(obs_names.into())?;
         }
         annotation.set_obs(df!(add_key => add_keys)?)?;
+        annotation.write_placeholders(n_obs, n_vars)?;
 
         // Set UNS. UNS includes children anndata locations and shared elements.
-        let filenames: Vec<_> = files
+        let filenames: Vec<_> = adatas
             .iter()
-            .map(|x| {
+            .map(|(_, x)| {
                 let mut filename = x.filename();
-                if use_absolute_path {
+                if use_absolute_path && !is_url(&filename) {
                     filename = std::fs::canonicalize(filename)?;
                 }
                 anyhow::Ok(filename.display().to_string())
@@ -227,13 +244,16 @@ impl<B: Backend> AnnDataSet<B> {
             }
         }
 
+        let x = StackedArrayElem::new_optional(xs)?;
+        let obs = StackedDataFrame::new(obs)?;
+        let obsm = StackedAxisArrays::new(Axis::Row, &obsm)?;
         let anndatas = StackedAnnData {
-            files,
+            files: adatas.drain(..).map(|(_, x)| x.file).collect(),
             n_obs,
             n_vars,
-            x: StackedArrayElem::new_optional(xs)?,
-            obs: StackedDataFrame::new(obs)?,
-            obsm: StackedAxisArrays::new(Axis::Row, &obsm)?,
+            x,
+            obs,
+            obsm,
         };
 
         Ok(Self {
@@ -267,7 +287,7 @@ impl<B: Backend> AnnDataSet<B> {
         let files: Vec<_> = adata_files
             .into_iter()
             .map(|(_, path)| {
-                if path.is_absolute() {
+                if path.is_absolute() || is_url(&path) {
                     B::open(path)
                 } else {
                     B::open(file_path.parent().unwrap_or(Path::new("./")).join(path))
@@ -277,10 +297,26 @@ impl<B: Backend> AnnDataSet<B> {
 
         let n_obs = annotation.n_obs()?;
         let n_vars = annotation.n_vars()?;
+        let mut anndatas = StackedAnnData::new(files, n_obs, n_vars)?;
+        if annotation.var.is_none()
+            && let Some(x) = &anndatas.x
+        {
+            anndatas.n_vars = x.shape()[1];
+            annotation.set_n_vars(anndatas.n_vars)?;
+        }
+        anndatas.check_shape()?;
         Ok(Self {
             annotation,
-            anndatas: Slot::new(StackedAnnData::new(files, n_obs, n_vars)?),
+            anndatas: Slot::new(anndatas),
         })
+    }
+
+    fn check_output(&self, out: &Path) -> Result<()> {
+        let anndatas = self.anndatas.inner()?;
+        anndatas
+            .files
+            .iter()
+            .try_for_each(|x| utils::check_output(&x.filename(), out))
     }
 
     /// Convert `AnnDataSet` to `AnnData` object
@@ -289,6 +325,7 @@ impl<B: Backend> AnnDataSet<B> {
     ///
     /// Returns an error if the output file cannot be written or `X` cannot be copied.
     pub fn to_adata<O: Backend, P: AsRef<Path>>(&self, out: P, copy_x: bool) -> Result<AnnData<O>> {
+        self.check_output(out.as_ref())?;
         self.annotation.write::<O, _>(&out, None, None)?;
         let adata = AnnData::open(O::open_rw(&out)?)?;
         if copy_x && let Some(x) = &self.anndatas.inner()?.x {
@@ -310,6 +347,7 @@ impl<B: Backend> AnnDataSet<B> {
         P: AsRef<Path>,
         S: AsRef<[SelectInfoElem]>,
     {
+        self.check_output(out.as_ref())?;
         self.annotation.write_select::<O, _, _>(&select, &out)?;
         let adata = AnnData::open(O::open_rw(&out)?)?;
         if copy_x && let Some(x) = &self.anndatas.inner()?.x {
@@ -385,6 +423,10 @@ fn update_anndata_location_dir<B: Backend, P: AsRef<Path>>(
             .transpose()
             .map_err(Into::into)
     })
+}
+
+fn is_url(path: &Path) -> bool {
+    path.to_str().is_some_and(|x| x.contains("://"))
 }
 
 /// Apply `relocate` to each (key, path) stored in `uns["AnnDataSet"]`, and save the result if anything changed.
@@ -478,6 +520,24 @@ impl<B: Backend> StackedAnnData<B> {
             obs: StackedDataFrame::new(obs)?,
             obsm: StackedAxisArrays::new(Axis::Row, &obsm)?,
         })
+    }
+
+    /// Whether the files still have the size that they had when the set was made.
+    fn check_shape(&self) -> Result<()> {
+        let x = self.x.as_ref().map(|x| x.shape());
+        let obs = (!self.obs.is_empty()).then(|| self.obs.height());
+        let obsm = self.obsm.data.values().map(|x| x.shape()[0]);
+        let n_obs = x.iter().map(|x| x[0]).chain(obs).chain(obsm);
+        for (axis, expected, found) in n_obs
+            .map(|n| ("rows", self.n_obs, n))
+            .chain(x.iter().map(|x| ("columns", self.n_vars, x[1])))
+        {
+            ensure!(
+                found == expected,
+                "the files of this data set were changed: they have {found} {axis}, not {expected}"
+            );
+        }
+        Ok(())
     }
 
     #[must_use]

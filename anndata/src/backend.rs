@@ -1,16 +1,34 @@
 mod datatype;
+mod draft;
+mod lock;
+mod memory;
+mod pool;
 use crate::data::{
     DynArray, SelectInfo, SelectInfoBounds, SelectInfoElem, SelectInfoElemBounds, Shape,
 };
 pub use datatype::{BackendData, DataType, ScalarType};
+pub use draft::{
+    Draft, DraftOp, Replacement, exchange, find_old, is_abandoned, is_draft_name,
+    is_from_this_process, list_drafts, new_draft_name, remove_abandoned, rename_if_exists, sibling,
+};
+pub(crate) use draft::{Hidden, add, write_file};
+pub use lock::FileLock;
+#[cfg(unix)]
+pub use lock::flock;
+pub use memory::{MIN_HUGE_PAGES_BYTES, advise_huge_pages};
+pub(crate) use pool::run_on_elements;
+pub use pool::{PerProcess, run_isolated};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use core::fmt::{Debug, Formatter};
-use ndarray::{Array, CowArray, Dimension, Ix0, IxDyn, arr0};
+use log::warn;
+use ndarray::{Array, CowArray, Dimension, Ix0, Ix1, IxDyn, arr0};
+use rayon::prelude::*;
 use serde::Deserialize;
 pub use serde_json::Value;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 /// The error of [`GroupOp::open_group`] and [`GroupOp::open_dataset`],
@@ -32,6 +50,15 @@ impl std::fmt::Display for IoError {
     }
 }
 
+impl IoError {
+    fn into_inner(self) -> anyhow::Error {
+        match self {
+            Self::Other(e) => e,
+            e @ Self::NotFound(_) => e.into(),
+        }
+    }
+}
+
 impl std::error::Error for IoError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -47,22 +74,56 @@ impl From<anyhow::Error> for IoError {
     }
 }
 
+/// An element of a kind that this library cannot read. Others in the file are not affected.
+#[derive(Debug)]
+pub struct Unsupported(pub String);
+
+impl std::fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unsupported {}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Compression {
+    /// The default: `zstd` with a fast level that suits the backend.
+    Auto,
+    /// Levels 1 to 9.
     Gzip(u8),
+    /// Levels 1 to 22. See [`blosc_level`](Self::blosc_level) for where there are fewer.
     Zst(u8),
+    /// Levels 1 to 9. Faster than the others, for larger files.
+    Lz4(u8),
+}
+
+impl Compression {
+    /// The level of Blosc that is closest to this level of `zstd`.
+    ///
+    /// Blosc has nine, for the levels 1, 3, 5, ... 15 and 22. It doesn't compress with others.
+    #[must_use]
+    pub const fn blosc_level(zstd: u8) -> u8 {
+        match zstd {
+            0 | 1 => 1,
+            2..=14 => zstd / 2 + 1,
+            15..=18 => 8,
+            _ => 9,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct WriteConfig {
     pub compression: Option<Compression>,
+    /// For arrays with as many dimensions.
     pub block_size: Option<Shape>,
 }
 
 impl Default for WriteConfig {
     fn default() -> Self {
         Self {
-            compression: Some(Compression::Zst(5)),
+            compression: Some(Compression::Auto),
             block_size: None,
         }
     }
@@ -71,7 +132,8 @@ impl Default for WriteConfig {
 impl WriteConfig {
     /// Fill in the block size and drop compression for tiny arrays, given the dataset's shape.
     pub(crate) fn for_shape(self, shape: &[usize]) -> Self {
-        let block_size = self.block_size.unwrap_or_else(|| {
+        let block_size = self.block_size.filter(|x| x.ndim() == shape.len());
+        let block_size = block_size.unwrap_or_else(|| {
             if shape.len() == 1 {
                 shape[0].min(16384).into()
             } else {
@@ -112,6 +174,25 @@ pub(crate) fn block_ranges(
 
 thread_local! {
     static DEFAULT_WRITE_CONFIG: RefCell<WriteConfig> = RefCell::new(WriteConfig::default());
+    static KEEP_OLD: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Whether old arrays stay until the new data is complete, which is the default.
+///
+/// `false`: large arrays in HDF5 files are deleted first. This is faster, as the data is written
+/// once instead of twice.
+///
+/// - If the write fails or the program is killed, this array is gone. The rest of the file stays.
+/// - Only for `X`, `layers`, `obsm`, `obsp`, `varm` and `varp`, written by this thread.
+/// - Other backends always keep the old data, as it takes no extra time there.
+pub fn set_keep_old(keep: bool) {
+    KEEP_OLD.set(keep);
+}
+
+/// See [`set_keep_old`].
+#[must_use]
+pub fn keeps_old() -> bool {
+    KEEP_OLD.get()
 }
 
 /// Set the default write configuration for all subsequent write operations.
@@ -128,6 +209,8 @@ pub fn get_default_write_config() -> WriteConfig {
 pub trait Backend: 'static {
     /// The name of the backend.
     const NAME: &'static str;
+    /// From this many items, two arrays are read by two threads.
+    const MIN_PARALLEL_READ: usize = 1 << 17;
 
     /// Data store
     type Store: StoreOp<Self> + GroupOp<Self> + Clone + Send + Sync;
@@ -137,6 +220,9 @@ pub trait Backend: 'static {
 
     /// Datasets store multi-dimensional arrays.
     type Dataset: DatasetOp<Self> + AttributeOp<Self> + Send + Sync;
+
+    /// New data that is not in its place yet.
+    type Draft: DraftOp<Self>;
 
     /// Create a new file at the given path.
     ///
@@ -158,6 +244,43 @@ pub trait Backend: 'static {
     ///
     /// Returns an error if the file does not exist or cannot be opened for writing.
     fn open_rw<P: AsRef<Path>>(path: P) -> Result<Self::Store>;
+
+    /// Called before a new file replaces the file or folder at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if [`new`](Self::new) would not replace it, or it is in use.
+    fn check_replaceable(_path: &Path) -> Result<()> {
+        Ok(())
+    }
+
+    /// Whether `path` is a file or folder of this computer.
+    #[must_use]
+    fn is_local(_path: &Path) -> bool {
+        true
+    }
+
+    /// Called before an element is written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this cannot be the name of an element.
+    fn check_name(name: &str) -> Result<()> {
+        ensure!(
+            !name.is_empty() && name != "." && !name.contains(['/', '\0']),
+            "{name:?} cannot be the name of an element"
+        );
+        Ok(())
+    }
+
+    /// `/` is allowed: older versions of Python's `anndata` write such columns to groups.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this cannot be the name of a column.
+    fn check_column_name(name: &str) -> Result<()> {
+        name.split('/').try_for_each(Self::check_name)
+    }
 }
 
 pub trait StoreOp<B: Backend + ?Sized> {
@@ -170,6 +293,56 @@ pub trait StoreOp<B: Backend + ?Sized> {
     ///
     /// Returns an error if the backend fails to close the file.
     fn close(self) -> Result<()>;
+
+    /// Called if nothing was found in the store.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no store. The default is for backends that notice it on opening.
+    fn check_exists(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Whether the store refuses all changes.
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
+    /// Start to replace data. `only`: nothing else than the element at this path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no place to write to.
+    fn new_draft(&self, only: Option<&str>) -> Result<B::Draft>;
+
+    /// Whether a draft for this element writes its data twice.
+    fn writes_twice(&self, _path: &str) -> bool {
+        false
+    }
+
+    /// Whether drafts take no extra time, so that new data uses them too.
+    fn commits_by_renaming(&self) -> bool {
+        false
+    }
+
+    /// Readers don't see what is written at `path` until [`Self::show`]. For stores without
+    /// other ways to add an element at once.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the backend fails to hide what is there.
+    fn hide(&self, _path: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// End [`Self::hide`]. If the data is not `complete`, it is deleted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the backend fails to write.
+    fn show(&self, _path: &str, _is_complete: bool) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub trait GroupOp<B: Backend + ?Sized> {
@@ -186,6 +359,27 @@ pub trait GroupOp<B: Backend + ?Sized> {
     ///
     /// Returns an error if the group cannot be created, e.g. `name` already exists.
     fn new_group(&self, name: &str) -> Result<B::Group>;
+
+    /// Create a group that is not part of the file. What is in it can be moved to this one
+    /// with [`GroupOp::adopt`], the rest is deleted with the group.
+    ///
+    /// `None` if the backend cannot do this.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the group cannot be created.
+    fn new_hidden_group(&self) -> Result<Option<B::Group>> {
+        Ok(None)
+    }
+
+    /// Move `name` from a hidden group to this group, all or nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the element cannot be moved.
+    fn adopt(&self, _hidden: &B::Group, _name: &str) -> Result<()> {
+        bail!("not supported by this backend")
+    }
 
     /// Open an existing group.
     ///
@@ -206,6 +400,22 @@ pub trait GroupOp<B: Backend + ?Sized> {
         shape: &Shape,
         config: WriteConfig,
     ) -> Result<B::Dataset>;
+
+    /// Like [`new_empty_dataset`](Self::new_empty_dataset), for a dataset that grows along
+    /// the first axis.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the dataset cannot be created, e.g. `name` already exists.
+    fn new_growing_dataset<T: BackendData>(
+        &self,
+        name: &str,
+        shape: &Shape,
+        config: WriteConfig,
+    ) -> Result<B::Dataset> {
+        self.new_empty_dataset::<T>(name, shape, config)
+    }
+
     /// Open an existing dataset.
     ///
     /// # Errors
@@ -227,6 +437,16 @@ pub trait GroupOp<B: Backend + ?Sized> {
     ///
     /// Returns an error if the backend fails to check for `name`.
     fn exists(&self, name: &str) -> Result<bool>;
+
+    /// Called before a selection of an array in this group is read.
+    /// Remote stores can load its parts together.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the selection is invalid or cannot be loaded.
+    fn prepare_select<S: AsRef<SelectInfoElem>>(&self, _selection: &[S]) -> Result<()> {
+        Ok(())
+    }
 
     /// Create a dataset named `name` and write `arr` to it.
     ///
@@ -277,6 +497,17 @@ pub trait AttributeOp<B: Backend + ?Sized> {
     ///
     /// Returns an error if the attribute cannot be written.
     fn new_json_attr(&mut self, name: &str, value: &Value) -> Result<()>;
+
+    /// Write several attributes. Some backends need only one request for all of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an attribute cannot be written.
+    fn new_json_attrs(&mut self, attrs: &[(&str, Value)]) -> Result<()> {
+        attrs
+            .iter()
+            .try_for_each(|(name, value)| self.new_json_attr(name, value))
+    }
 
     /// Read the attribute `name` as a JSON value.
     ///
@@ -341,6 +572,16 @@ pub trait DatasetOp<B: Backend + ?Sized> {
         T: BackendData,
         S: AsRef<SelectInfoElem>,
         D: Dimension;
+
+    /// Overwrite a single value where it is. Returns false if the type differs, or if the
+    /// file could be left with half of the new value.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the backend fails to write.
+    fn overwrite_scalar<T: BackendData>(&self, _value: &T) -> Result<bool> {
+        Ok(false)
+    }
 
     /// Read the part of the dataset given by `selection`.
     ///
@@ -424,6 +665,19 @@ pub trait DatasetOp<B: Backend + ?Sized> {
         Ok(Array::from_shape_vec(out_shape.as_ref(), data)?.into_dimensionality()?)
     }
 
+    /// Read ranges of a 1D dataset, one after the other, converting to `T`.
+    /// They can overlap, and be in any order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a range is out of bounds, the backend fails to read, or the data cannot be converted to `T`.
+    fn read_ranges_cast<T: BackendData>(&self, ranges: &[Range<usize>]) -> Result<Vec<T>>
+    where
+        Self: Sized + Sync,
+    {
+        read_each_range(self, ranges)
+    }
+
     /// Read the whole dataset.
     ///
     /// # Errors
@@ -482,6 +736,33 @@ pub trait DatasetOp<B: Backend + ?Sized> {
     }
 }
 
+/// For backends without a faster way to read many ranges.
+///
+/// # Errors
+///
+/// Returns an error if a range is out of bounds, the backend fails to read, or the data cannot be converted to `T`.
+pub fn read_each_range<B, D, T>(dataset: &D, ranges: &[Range<usize>]) -> Result<Vec<T>>
+where
+    B: Backend + ?Sized,
+    D: DatasetOp<B> + Sync,
+    T: BackendData,
+{
+    let read = |range: &Range<usize>| {
+        let range = [SelectInfoElem::from(range.clone())];
+        let items = dataset.read_array_slice_cast::<T, Ix1, _>(&range)?;
+        anyhow::Ok(items.into_raw_vec_and_offset().0)
+    };
+    if let [range] = ranges {
+        return read(range);
+    }
+    let parts: Vec<Vec<T>> = run_isolated(|| ranges.par_iter().map(read).collect::<Result<_>>())?;
+    let mut items = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+    for part in parts {
+        items.extend(part);
+    }
+    Ok(items)
+}
+
 #[derive(Default)]
 pub enum DataContainer<B: Backend> {
     Group(B::Group),
@@ -523,6 +804,13 @@ impl<B: Backend> AttributeOp<B> for DataContainer<B> {
             DataContainer::Null => bail!("Null container"),
         }
     }
+    fn new_json_attrs(&mut self, attrs: &[(&str, Value)]) -> Result<()> {
+        match self {
+            DataContainer::Group(g) => g.new_json_attrs(attrs),
+            DataContainer::Dataset(d) => d.new_json_attrs(attrs),
+            DataContainer::Null => bail!("Null container"),
+        }
+    }
     fn get_json_attr(&self, name: &str) -> Result<Value> {
         match self {
             DataContainer::Group(g) => g.get_json_attr(name),
@@ -547,11 +835,49 @@ impl<B: Backend> DataContainer<B> {
                 Err(IoError::NotFound(_)) if matches!(e1, IoError::NotFound(_)) => {
                     Err(IoError::NotFound(name.to_owned()))
                 }
+                Err(_) if matches!(&e1, IoError::Other(e) if e.is::<Unsupported>()) => Err(e1),
                 Err(e2) => Err(IoError::Other(anyhow::Error::from(e2).context(e1).context(
                     format!("Error opening group or dataset named '{name}' in group"),
                 ))),
             },
         }
+    }
+
+    /// Open the values of the array `name`, and its mask if it can have missing values.
+    /// Python stores text from pandas 3 like this, also row names.
+    pub(crate) fn open_values<G: GroupOp<B>>(
+        group: &G,
+        name: &str,
+    ) -> Result<(B::Dataset, Option<B::Dataset>)> {
+        match Self::open(group, name)? {
+            DataContainer::Dataset(values) => Ok((values, None)),
+            container => {
+                let ty = container.encoding_type()?;
+                ensure!(
+                    ty == DataType::NullableArray,
+                    "expecting an array but found: '{ty}'"
+                );
+                let group = container.as_group()?;
+                Ok((
+                    group.open_dataset("values")?,
+                    Some(group.open_dataset("mask")?),
+                ))
+            }
+        }
+    }
+
+    /// Call before a change, which would otherwise fail halfway and leave wrong data in memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the container is `Null` or its store is read-only.
+    pub fn check_writable(&self) -> Result<()> {
+        ensure!(
+            !self.store()?.is_read_only(),
+            "cannot change {}: the file is open read-only",
+            self.path().display()
+        );
+        Ok(())
     }
 
     /// Delete the container from its store.
@@ -596,8 +922,10 @@ impl<B: Backend> DataContainer<B> {
             },
             "dataframe" => DataType::DataFrame,
             "mapping" | "dict" => DataType::Mapping,
-            "nullable-integer" | "nullable-boolean" => DataType::NullableArray,
-            ty => bail!("the anndata file contains an unsupported encoding type: '{ty}'"),
+            "nullable-integer" | "nullable-boolean" | "nullable-string-array" => {
+                DataType::NullableArray
+            }
+            ty => bail!(Unsupported(format!("unsupported encoding type: '{ty}'"))),
         };
         Ok(ty)
     }
@@ -627,7 +955,26 @@ impl<B: Backend> DataContainer<B> {
     }
 }
 
-/// Open every child of `group` in parallel and convert it with `f`.
+/// Call before memory is needed for an array of a file: damaged ones can have any shape. The
+/// program would be stopped then.
+///
+/// # Errors
+///
+/// Returns an error if there is not enough memory for the array.
+pub fn check_memory<T>(shape: &Shape) -> Result<()> {
+    const SMALL: usize = 1 << 30;
+    let sizes = shape.as_ref().iter().chain([&size_of::<T>()]);
+    let bytes = sizes.copied().try_fold(1, usize::checked_mul);
+    let is_possible = |n| n <= SMALL || Vec::<u8>::new().try_reserve_exact(n).is_ok();
+    ensure!(
+        bytes.is_some_and(is_possible),
+        "there is not enough memory for an array of the shape {shape:?}"
+    );
+    Ok(())
+}
+
+/// Open every child of `group` in parallel and convert it with `f`. Those that cannot be read
+/// are left out, with a warning.
 ///
 /// # Errors
 ///
@@ -637,19 +984,54 @@ pub fn read_containers<B: Backend, T: Send>(
     f: impl Fn(DataContainer<B>) -> Result<T> + Sync + Send,
 ) -> Result<HashMap<String, T>> {
     use rayon::prelude::*;
-    group
-        .list()?
-        .into_par_iter()
-        .map(|k| {
-            let v = f(DataContainer::open(group, &k)?)?;
-            Ok((k, v))
-        })
-        .collect()
+    let names = group.list()?;
+    let read = |name: String| match DataContainer::open(group, &name) {
+        // For example after a failed write
+        Err(IoError::NotFound(_)) => Ok((name, Err("no metadata".to_owned()))),
+        x => match x.map_err(IoError::into_inner).and_then(&f) {
+            Ok(x) => Ok((name, Ok(x))),
+            Err(e) if e.is::<Unsupported>() => Ok((name, Err(e.to_string()))),
+            Err(e) => {
+                let path = group.path().join(name);
+                Err(e.context(format!("cannot read {}", path.display())))
+            }
+        },
+    };
+    let all = run_isolated(|| names.into_par_iter().map(read).collect::<Result<Vec<_>>>())?;
+    let mut found = HashMap::with_capacity(all.len());
+    for (name, x) in all {
+        match x {
+            Ok(x) => drop(found.insert(name, x)),
+            // Not in the pool: loggers can need a lock of this thread
+            Err(e) => warn!("ignoring {}/{name}: {e}", group.path().display()),
+        }
+    }
+    Ok(found)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::block_ranges;
+    use super::{Compression, block_ranges, check_memory};
+
+    #[test]
+    fn test_blosc_level() {
+        // As in Blosc
+        let zstd = |blosc: u8| if blosc < 9 { blosc * 2 - 1 } else { 22 };
+        for level in 0..=u8::MAX {
+            let near = Compression::blosc_level(level);
+            let distance = |x: u8| zstd(x).abs_diff(level);
+            assert!((1..=9).contains(&near), "{level}");
+            let is_closest = (1..=9).all(|x| distance(near) <= distance(x));
+            assert!(is_closest, "{level}: {near}");
+        }
+    }
+
+    #[test]
+    fn test_check_memory() {
+        let check = |x: &[usize]| check_memory::<f64>(&x.into()).is_ok();
+        assert!(check(&[]) && check(&[0, usize::MAX]) && check(&[1000, 1000]));
+        assert!(!check(&[1 << 62]) && !check(&[1 << 59]) && !check(&[1 << 40, 1 << 40]));
+    }
 
     #[test]
     fn test_block_ranges() {

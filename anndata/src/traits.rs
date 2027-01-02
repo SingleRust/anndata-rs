@@ -3,7 +3,7 @@ use std::{collections::HashMap, path::Path};
 use crate::{
     AnnData, AnnDataSet, ArrayElem, AxisArrays, Backend, Elem, ElemCollection, StackedArrayElem,
     StackedAxisArrays,
-    backend::DataType,
+    backend::{DataType, GroupOp, add},
     container::{ChunkedArrayElem, InnerDataFrameElem, StackedChunkedArrayElem},
     data::*,
 };
@@ -369,10 +369,11 @@ pub trait AnnDataOp {
 
         // Create anndata files
         std::fs::create_dir_all(&out_dir)?;
+        let suffix = if B::NAME == "zarr" { "zarr" } else { "h5ad" };
         let adatas: Vec<_> = indices
             .into_iter()
             .map(|(key, idx)| {
-                let path = out_dir.as_ref().join(format!("{key}.h5ad"));
+                let path = out_dir.as_ref().join(format!("{key}.{suffix}"));
                 let adata = AnnData::<B>::new(&path)?;
                 adata.set_n_obs(idx.len())?;
                 adata.set_n_vars(n_vars)?;
@@ -397,12 +398,12 @@ pub trait AnnDataOp {
                 let idx = SelectInfoElem::from(idx);
                 if !obs_names.is_empty() {
                     adata.set_obs_names(obs_names.select(&idx)?)?;
+                    adata.set_obs(Selectable::select_axis(&obs, 0, idx)?)?;
                 }
                 if !var_names.is_empty() {
                     adata.set_var_names(var_names.clone())?;
                 }
                 adata.set_var(var.clone())?;
-                adata.set_obs(Selectable::select_axis(&obs, 0, idx)?)?;
             }
         }
 
@@ -442,10 +443,13 @@ pub trait AnnDataOp {
             }
         }
 
-        Ok(adatas
+        adatas
             .into_iter()
-            .map(|(key, adata, _)| (key.clone(), adata))
-            .collect())
+            .map(|(key, adata, idx)| {
+                adata.write_placeholders(idx.len(), n_vars)?;
+                Ok((key.clone(), adata))
+            })
+            .collect()
     }
 }
 
@@ -651,44 +655,41 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
     }
 
     fn set_x_from_iter<I: Iterator<Item = D>, D: ArrayChunk>(&self, iter: I) -> Result<()> {
-        let mut obs_lock = self.n_obs.lock();
-        let mut vars_lock = self.n_vars.lock();
-        self.del_x()?;
-        let new_elem = ArrayElem::try_from(ArrayChunk::write_by_chunk(iter, &self.file, "X")?)?;
-        let shape = new_elem.inner()?.shape().clone();
-
-        match obs_lock.try_set(shape[0]).and(vars_lock.try_set(shape[1])) {
-            Ok(()) => {
-                self.x.swap(&new_elem);
-                Ok(())
-            }
-            Err(e) => {
-                new_elem.clear()?;
-                Err(e)
-            }
+        let _changes = self.changes.lock();
+        // `iter` can read from here, so nothing else is locked meanwhile
+        let write = |group: &B::Group, name: &str| {
+            let container = D::write_by_chunk(iter, group, name)?;
+            self.check_x_shape(&ArrayData::get_shape(&container)?)?;
+            Ok(container)
+        };
+        if self.x.is_none() {
+            let new = add(&self.file.open_group("/")?, "X", write)?;
+            self.x.swap(&ArrayElem::try_from(new)?);
+        } else {
+            self.x.replace_with(write)?;
         }
+        let shape = self.x.inner()?.shape().clone();
+        self.finish_set_x(&shape)
     }
 
     fn set_x<D: Into<ArrayData>>(&self, data: D) -> Result<()> {
         let data = data.into();
         let shape = data.shape();
-        ensure!(
-            shape.ndim() >= 2,
-            "X must be a N dimensional array, where N >= 2"
-        );
-        self.n_obs.try_set(shape[0])?;
-        self.n_vars.try_set(shape[1])?;
+        let _changes = self.changes.lock();
+        self.check_x_shape(&shape)?;
 
         if self.x.is_none() {
-            let new_elem = ArrayElem::try_from(data.write(&self.file, "X")?)?;
-            self.x.swap(&new_elem);
+            let write = |group: &B::Group, name: &str| data.write(group, name);
+            let new = add(&self.file.open_group("/")?, "X", write)?;
+            self.x.swap(&ArrayElem::try_from(new)?);
         } else {
-            self.x.inner()?.save(data)?;
+            self.x.save(data, None)?;
         }
-        Ok(())
+        self.finish_set_x(&shape)
     }
 
     fn del_x(&self) -> Result<()> {
+        let _changes = self.changes.lock();
         self.x.clear()
     }
 
@@ -700,94 +701,91 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
     }
 
     fn set_n_obs(&self, n: usize) -> Result<()> {
-        let mut n_obs = self.n_obs.lock();
-        if let Err(e) = n_obs.try_set(n) {
-            if self.x.is_none()
-                && self.obs.is_none()
-                && self.obsm()?.is_empty()
-                && self.obsp()?.is_empty()
-                && self.layers()?.is_empty()
-            {
-                n_obs.set(n);
-            } else {
-                return Err(e);
-            }
+        let _changes = self.changes.lock();
+        let is_unused = || {
+            anyhow::Ok(
+                self.x.is_none()
+                    && self.obs.is_none()
+                    && self.obsm()?.is_empty()
+                    && self.obsp()?.is_empty()
+                    && self.layers()?.is_empty(),
+            )
+        };
+        if let Err(e) = self.n_obs.check(n)
+            && !is_unused()?
+        {
+            return Err(e);
         }
+        self.n_obs.set(n);
         Ok(())
     }
     fn set_n_vars(&self, n: usize) -> Result<()> {
-        let mut n_vars = self.n_vars.lock();
-        if let Err(e) = n_vars.try_set(n) {
-            if self.x.is_none()
-                && self.var.is_none()
-                && self.varm()?.is_empty()
-                && self.varp()?.is_empty()
-                && self.layers()?.is_empty()
-            {
-                n_vars.set(n);
-            } else {
-                return Err(e);
-            }
+        let _changes = self.changes.lock();
+        let is_unused = || {
+            anyhow::Ok(
+                self.x.is_none()
+                    && self.var.is_none()
+                    && self.varm()?.is_empty()
+                    && self.varp()?.is_empty()
+                    && self.layers()?.is_empty(),
+            )
+        };
+        if let Err(e) = self.n_vars.check(n)
+            && !is_unused()?
+        {
+            return Err(e);
         }
+        self.n_vars.set(n);
         Ok(())
     }
 
     fn obs_names(&self) -> Result<DataFrameIndex> {
-        Ok(self
-            .obs
+        self.obs
             .lock()
             .as_ref()
-            .map_or(DataFrameIndex::empty(), |obs| obs.index.clone()))
+            .map_or(Ok(DataFrameIndex::empty()), |obs| obs.index().cloned())
     }
 
     fn var_names(&self) -> Result<DataFrameIndex> {
-        Ok(self
-            .var
+        self.var
             .lock()
             .as_ref()
-            .map_or(DataFrameIndex::empty(), |var| var.index.clone()))
+            .map_or(Ok(DataFrameIndex::empty()), |var| var.index().cloned())
     }
 
     fn set_obs_names(&self, index: DataFrameIndex) -> Result<()> {
-        self.n_obs.try_set(index.len())?;
-        if self.obs.is_none() {
-            let df = InnerDataFrameElem::new(&self.file, "obs", Some(index), &DataFrame::empty())?;
-            self.obs.insert(df);
-        } else {
-            self.obs.inner()?.set_index(index)?;
+        let _changes = self.changes.lock();
+        self.n_obs.check(index.len())?;
+        if !self.obs.is_none() {
+            return self.set_names(&self.obs, &self.obsm, index);
         }
-        // Dataframes in obsm are indexed by the obs names.
-        self.obsm
-            .lock()
-            .as_mut()
-            .map(super::container::collection::InnerAxisArrays::update_index)
-            .transpose()?;
-        Ok(())
+        let names = Some(index.clone());
+        let new = InnerDataFrameElem::new(&self.file, "obs", names, &DataFrame::empty())?;
+        self.obs.insert(new);
+        self.n_obs.set(index.len());
+        self.set_frame_names(&self.obsm, &index)
     }
 
     fn set_var_names(&self, index: DataFrameIndex) -> Result<()> {
-        self.n_vars.try_set(index.len())?;
-        if self.var.is_none() {
-            let df = InnerDataFrameElem::new(&self.file, "var", Some(index), &DataFrame::empty())?;
-            self.var.insert(df);
-        } else {
-            self.var.inner()?.set_index(index)?;
+        let _changes = self.changes.lock();
+        self.n_vars.check(index.len())?;
+        if !self.var.is_none() {
+            return self.set_names(&self.var, &self.varm, index);
         }
-        self.varm
-            .lock()
-            .as_mut()
-            .map(super::container::collection::InnerAxisArrays::update_index)
-            .transpose()?;
-        Ok(())
+        let names = Some(index.clone());
+        let new = InnerDataFrameElem::new(&self.file, "var", names, &DataFrame::empty())?;
+        self.var.insert(new);
+        self.n_vars.set(index.len());
+        self.set_frame_names(&self.varm, &index)
     }
 
     fn obs_ix<'a, I: IntoIterator<Item = &'a str>>(&self, names: I) -> Result<Vec<usize>> {
         let inner = self.obs.inner()?;
+        let index = inner.index()?;
         names
             .into_iter()
             .map(|i| {
-                inner
-                    .index
+                index
                     .get_index(i)
                     .context(format!("'{i}' does not exist in obs_names"))
             })
@@ -796,11 +794,11 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
 
     fn var_ix<'a, I: IntoIterator<Item = &'a str>>(&self, names: I) -> Result<Vec<usize>> {
         let inner = self.var.inner()?;
+        let index = inner.index()?;
         names
             .into_iter()
             .map(|i| {
-                inner
-                    .index
+                index
                     .get_index(i)
                     .context(format!("'{i}' does not exist in obs_names"))
             })
@@ -823,13 +821,16 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
     fn set_obs(&self, obs: DataFrame) -> Result<()> {
         let nrows = obs.height();
         if nrows != 0 || obs.width() != 0 {
-            self.n_obs.try_set(nrows)?;
+            let _changes = self.changes.lock();
+            self.n_obs.check(nrows)?;
             if self.obs.is_none() {
                 self.obs
                     .insert(InnerDataFrameElem::new(&self.file, "obs", None, &obs)?);
+                self.set_frame_names(&self.obsm, &nrows.into())?;
             } else {
                 self.obs.inner()?.save(obs)?;
             }
+            self.n_obs.set(nrows);
         }
         Ok(())
     }
@@ -837,23 +838,30 @@ impl<B: Backend> AnnDataOp for AnnData<B> {
     fn set_var(&self, var: DataFrame) -> Result<()> {
         let nrows = var.height();
         if nrows != 0 || var.width() != 0 {
-            self.n_vars.try_set(nrows)?;
+            let _changes = self.changes.lock();
+            self.n_vars.check(nrows)?;
             if self.var.is_none() {
                 self.var
                     .insert(InnerDataFrameElem::new(&self.file, "var", None, &var)?);
+                self.set_frame_names(&self.varm, &nrows.into())?;
             } else {
                 self.var.inner()?.save(var)?;
             }
+            self.n_vars.set(nrows);
         }
         Ok(())
     }
 
     fn del_obs(&self) -> Result<()> {
-        self.get_obs().clear()
+        let _changes = self.changes.lock();
+        let n = self.n_obs.get();
+        self.delete_table("obs", &self.obs, &self.obsm, n)
     }
 
     fn del_var(&self) -> Result<()> {
-        self.get_var().clear()
+        let _changes = self.changes.lock();
+        let n = self.n_vars.get();
+        self.delete_table("var", &self.var, &self.varm, n)
     }
 
     fn uns(&self) -> Result<Self::ElemCollectionRef<'_>> {
@@ -1175,10 +1183,12 @@ impl<B: Backend> ElemCollectionOp for &ElemCollection<B> {
     }
 
     fn add<D: Into<Data>>(&self, key: &str, data: D) -> Result<()> {
+        let _changes = self.lock_changes();
         self.inner_or_init()?.add_data(key, data.into())
     }
 
     fn remove(&self, key: &str) -> Result<()> {
+        let _changes = self.lock_changes();
         if let Some(x) = self.lock().as_mut() {
             x.remove_data(key)?;
         }
@@ -1396,6 +1406,7 @@ impl<B: Backend> AxisArraysOp for &AxisArrays<B> {
     }
 
     fn add<D: Into<ArrayData>>(&self, key: &str, data: D) -> Result<()> {
+        let _changes = self.lock_changes();
         self.inner_or_init()?.add_data(key, data)
     }
 
@@ -1404,10 +1415,11 @@ impl<B: Backend> AxisArraysOp for &AxisArrays<B> {
         I: Iterator<Item = D>,
         D: ArrayChunk,
     {
-        self.inner_or_init()?.add_data_from_iter(key, data)
+        self.add_from_iter(key, data)
     }
 
     fn remove(&self, key: &str) -> Result<()> {
+        let _changes = self.lock_changes();
         if let Some(x) = self.lock().as_mut() {
             x.remove_data(key)?;
         }

@@ -1,5 +1,10 @@
 use crate::{
-    backend::{AttributeOp, Backend, DataContainer, DataType, GroupOp},
+    backend::{
+        AttributeOp, Backend, DataContainer, DataType, Draft, GroupOp, StoreOp, add, keeps_old,
+        run_isolated, run_on_elements,
+    },
+    container::write_placeholder,
+    data::array::{Categories, activate_index, write_column, write_indexed},
     data::index::VecVecIndex,
     data::*,
 };
@@ -12,15 +17,14 @@ use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use polars::{
     datatypes::PlSmallStr,
     frame::DataFrame,
-    lazy::frame::IntoLazy,
-    prelude::{Column, IntoColumn, UnionArgs, concat},
+    prelude::{Column, IntoColumn},
 };
 use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use smallvec::SmallVec;
 use std::{
     collections::HashMap,
     ops::{Deref, DerefMut},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 /// Slot stores an optional object wrapped by Arc and Mutex.
@@ -62,6 +66,17 @@ impl<T> Slot<T> {
         self.0.lock().is_none()
     }
 
+    /// The address of the object. The same one if both are the same object.
+    #[must_use]
+    pub fn address(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
+    #[must_use]
+    pub fn is_locked(&self) -> bool {
+        self.0.is_locked()
+    }
+
     /// Get a locked reference to the inner Option data.
     pub fn lock(&self) -> MutexGuard<'_, Option<T>> {
         self.0.lock()
@@ -101,6 +116,20 @@ impl<T> Slot<T> {
     }
 }
 
+/// Write `data` over the contents of `container`. They stay if this fails.
+fn replace<B: Backend>(container: &mut DataContainer<B>, data: &impl Writable) -> Result<()> {
+    container.check_writable()?;
+    data.check::<B>()?;
+    let mut draft = Draft::new_single(container.store()?);
+    data.stage(&mut draft, container)?;
+    draft.commit([container])
+}
+
+fn column_names(data: &DataFrame) -> IndexSet<String> {
+    let names = data.get_column_names().into_iter();
+    names.map(PlSmallStr::to_string).collect()
+}
+
 /// Locked inner data of a non-empty slot.
 pub type Inner<'a, T> = MappedMutexGuard<'a, T>;
 
@@ -109,7 +138,9 @@ pub struct InnerDataFrameElem<B: Backend> {
     element: Option<DataFrame>,
     container: DataContainer<B>,
     column_names: IndexSet<String>,
-    pub index: DataFrameIndex,
+    n_rows: usize,
+    /// Empty until needed: reading it takes most of the time to open a file with many rows.
+    index: OnceLock<DataFrameIndex>,
 }
 
 impl<B: Backend> InnerDataFrameElem<B> {
@@ -118,30 +149,45 @@ impl<B: Backend> InnerDataFrameElem<B> {
     /// # Errors
     ///
     /// Returns an error if the index and the dataframe have different lengths, or the backend fails to write the dataframe or the index.
-    pub fn new<G: GroupOp<B>>(
-        location: &G,
+    pub fn new(
+        location: &B::Store,
         name: &str,
         index: Option<DataFrameIndex>,
         df: &DataFrame,
+    ) -> Result<Self> {
+        Self::with_categories(location, name, index, df, &Categories::default())
+    }
+
+    pub(crate) fn with_categories(
+        location: &B::Store,
+        name: &str,
+        index: Option<DataFrameIndex>,
+        df: &DataFrame,
+        categories: &Categories,
     ) -> Result<Self> {
         let index = index.unwrap_or(df.height().into());
         ensure!(
             df.height() == 0 || index.len() == df.height(),
             "cannot create dataframe element as lengths of index and dataframe differ"
         );
-        let mut container = df.write(location, name)?;
-        index.overwrite(&mut container)?;
-
-        let column_names = df
-            .get_column_names()
-            .into_iter()
-            .map(PlSmallStr::to_string)
-            .collect();
+        df.check::<B>()?;
+        let has_placeholder = location.exists(name)?;
+        if has_placeholder && !location.commits_by_renaming() {
+            location.delete(name)?;
+        }
+        let write =
+            |group: &B::Group, name: &str| write_indexed(df, group, name, &index, categories);
+        let container = add(&location.open_group("/")?, name, write).inspect_err(|_| {
+            if has_placeholder {
+                let _ = write_placeholder::<B>(location, name, index.len());
+            }
+        })?;
         Ok(Self {
             element: None,
             container,
-            column_names,
-            index,
+            column_names: column_names(df),
+            n_rows: index.len(),
+            index: index.into(),
         })
     }
 }
@@ -158,7 +204,27 @@ impl<B: Backend> InnerDataFrameElem<B> {
     }
 
     pub fn height(&self) -> usize {
-        self.index.len()
+        self.n_rows
+    }
+
+    /// Get the names of the rows, reading them from the backend the first time.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the names cannot be read, or their number differs from that of the rows.
+    pub fn index(&self) -> Result<&DataFrameIndex> {
+        if let Some(index) = self.index.get() {
+            return Ok(index);
+        }
+        let index = DataFrameIndex::read(&self.container)?;
+        ensure!(
+            index.len() == self.n_rows,
+            "'{}' has {} rows, but {} names",
+            self.container.path().display(),
+            self.n_rows,
+            index.len()
+        );
+        Ok(self.index.get_or_init(|| index))
     }
 
     /// Get a column by name, reading the dataframe if needed.
@@ -195,13 +261,10 @@ impl<B: Backend> InnerDataFrameElem<B> {
     ///
     /// Returns an error if the new index has a different length, or the backend fails to write it.
     pub fn set_index(&mut self, index: DataFrameIndex) -> Result<()> {
-        ensure!(
-            self.index.len() == index.len(),
-            "cannot change the index as the lengths differ"
-        );
-        self.index = index;
-        self.index.overwrite(&mut self.container)?;
-        Ok(())
+        let mut draft = Draft::new(self.container.store()?);
+        let name = self.stage_index(&mut draft, &index)?;
+        draft.commit([&mut self.container])?;
+        self.use_index(index, &name)
     }
 
     /// Get the dataframe, reading it from the backend if it is not cached.
@@ -249,20 +312,49 @@ impl<B: Backend> InnerDataFrameElem<B> {
     pub fn save(&mut self, data: DataFrame) -> Result<()> {
         let num_recs = data.height();
         ensure!(
-            num_recs == 0 || self.index.len() == num_recs,
+            num_recs == 0 || self.n_rows == num_recs,
             "cannot update dataframe as lengths differ"
         );
-        let new = data.overwrite(std::mem::take(&mut self.container))?;
-        let _ = std::mem::replace(&mut self.container, new);
-        self.column_names = data
-            .get_column_names()
-            .into_iter()
-            .map(PlSmallStr::to_string)
-            .collect();
+        if !self.add_columns(&data)? {
+            replace(&mut self.container, &data)?;
+        }
+        self.column_names = column_names(&data);
         if self.element.is_some() {
             self.element = Some(data);
         }
         Ok(())
+    }
+
+    /// Faster than a draft, if there are no columns yet. Otherwise returns `false`.
+    fn add_columns(&mut self, data: &DataFrame) -> Result<bool> {
+        self.container.check_writable()?;
+        data.check::<B>()?;
+        let group = self.container.as_group()?;
+        if !self.column_names.is_empty()
+            || self.n_rows != data.height()
+            || group.store()?.commits_by_renaming()
+        {
+            return Ok(false);
+        }
+        for x in data.columns() {
+            if x.name().contains('/') || group.exists(x.name())? {
+                return Ok(false);
+            }
+        }
+        let mut result = Ok(());
+        for (i, x) in data.columns().iter().enumerate() {
+            result =
+                add::<B>(group, x.name(), |group, name| write_column(x, group, name)).map(drop);
+            if result.is_err() {
+                for x in &data.columns()[..i] {
+                    let _ = group.delete(x.name());
+                }
+                break;
+            }
+        }
+        // Not part of the data frame before this
+        result.and_then(|()| data.metadata().save(&mut self.container))?;
+        Ok(true)
     }
 
     /// inplace subsetting the `DataFrameElem`.
@@ -274,15 +366,97 @@ impl<B: Backend> InnerDataFrameElem<B> {
     where
         S: AsRef<SelectInfoElem>,
     {
-        // Select before touching the index: reading the dataframe takes its
-        // first dimension shape from the index stored in the container,
-        // so we need to select the dataframe before we change the index so the selection is valid.
-        let df = self.select(selection)?;
-        if let Some(rows) = selection.first() {
-            self.index = self.index.select(rows.as_ref())?;
+        let mut draft = Draft::new(self.container.store()?);
+        let new = self.stage_subset(&mut draft, selection)?;
+        draft.commit([&mut self.container])?;
+        self.finish_subset(new);
+        Ok(())
+    }
+
+    /// Write the selected part to `draft`. After the commit, call `finish_subset`.
+    pub(crate) fn stage_subset<S>(
+        &mut self,
+        draft: &mut Draft<B>,
+        selection: &[S],
+    ) -> Result<(DataFrame, DataFrameIndex)>
+    where
+        S: AsRef<SelectInfoElem>,
+    {
+        let is_cached = self.element.is_some();
+        let data = self.select(selection)?;
+        if !is_cached {
+            self.element = None;
         }
-        self.index.overwrite(&mut self.container)?;
-        self.save(df)
+        let index = match selection.first() {
+            Some(rows) => self.index()?.select(rows.as_ref())?,
+            None => self.index()?.clone(),
+        };
+        let categories = self.categories(&data).only_used();
+        let (group, name) = draft.replace(&self.container.path(), None)?;
+        write_indexed(&data, group, &name, &index, &categories)?;
+        Ok((data, index))
+    }
+
+    /// Write new contents to `draft`. After the commit, call `finish_subset`.
+    pub(crate) fn stage_with_names(
+        &self,
+        draft: &mut Draft<B>,
+        data: DataFrame,
+        index: DataFrameIndex,
+    ) -> Result<(DataFrame, DataFrameIndex)> {
+        self.container.check_writable()?;
+        data.check::<B>()?;
+        let categories = self.categories(&data);
+        let (group, name) = draft.replace(&self.container.path(), None)?;
+        write_indexed(&data, group, &name, &index, &categories)?;
+        Ok((data, index))
+    }
+
+    /// Codes for those columns of `data` that are categories here, but were read as text.
+    /// `data` is this data frame or a selection of it.
+    pub fn encode_categories(&self, data: &DataFrame) -> Vec<(String, CategoricalArray)> {
+        let categories = self.categories(data);
+        let categories = if data.height() == self.n_rows {
+            categories
+        } else {
+            categories.only_used()
+        };
+        categories.encode_all(data)
+    }
+
+    /// To write `data` like the columns here.
+    pub(crate) fn categories(&self, data: &DataFrame) -> Categories {
+        Categories::read(&self.container, data)
+    }
+
+    pub(crate) fn finish_subset(&mut self, (data, index): (DataFrame, DataFrameIndex)) {
+        self.column_names = column_names(&data);
+        self.n_rows = index.len();
+        self.index = index.into();
+        self.element = self.element.is_some().then_some(data);
+    }
+
+    /// Returns the name for `use_index` after the commit.
+    pub(crate) fn stage_index(
+        &self,
+        draft: &mut Draft<B>,
+        index: &DataFrameIndex,
+    ) -> Result<String> {
+        ensure!(
+            self.n_rows == index.len(),
+            "cannot change the index as the lengths differ"
+        );
+        index.stage(draft, &self.container)
+    }
+
+    /// After `index` was written as `name`.
+    pub(crate) fn use_index(&mut self, index: DataFrameIndex, name: &str) -> Result<()> {
+        self.index = index.into();
+        activate_index(&mut self.container, name)
+    }
+
+    pub(crate) fn container(&mut self) -> &mut DataContainer<B> {
+        &mut self.container
     }
 
     /// Inplace subsetting along one axis of the `DataFrameElem`.
@@ -309,7 +483,7 @@ impl<B: Backend> TryFrom<DataContainer<B>> for DataFrameElem<B> {
         match container.encoding_type()? {
             DataType::DataFrame => {
                 //let grp = container.as_group()?;
-                let index = DataFrameIndex::read(&container)?;
+                let n_rows = DataFrame::get_shape(&container)?[0];
                 let column_names = container
                     .get_attr::<Vec<String>>("column-order")?
                     .into_iter()
@@ -318,7 +492,8 @@ impl<B: Backend> TryFrom<DataContainer<B>> for DataFrameElem<B> {
                     element: None,
                     container,
                     column_names,
-                    index,
+                    n_rows,
+                    index: OnceLock::new(),
                 };
                 Ok(Slot::new(df))
             }
@@ -334,9 +509,12 @@ impl<B: Backend> DataFrameElem<B> {
     ///
     /// Returns an error if the backend fails to delete the stored data.
     pub fn clear(&self) -> Result<()> {
-        if let Some(elem) = self.extract() {
+        let mut slot = self.lock();
+        if let Some(elem) = slot.as_ref() {
+            elem.container.check_writable()?;
             DataContainer::delete(&elem.container)?;
         }
+        *slot = None;
         Ok(())
     }
 }
@@ -346,7 +524,7 @@ impl<B: Backend> DataFrameElem<B> {
 pub struct InnerElem<B: Backend> {
     dtype: DataType,
     cache_enabled: bool,
-    container: DataContainer<B>,
+    pub(super) container: DataContainer<B>,
     element: Option<Data>,
 }
 
@@ -391,8 +569,7 @@ impl<B: Backend> InnerElem<B> {
     }
 
     pub(crate) fn save(&mut self, data: Data) -> Result<()> {
-        let new = data.overwrite(std::mem::take(&mut self.container))?;
-        let _ = std::mem::replace(&mut self.container, new);
+        replace(&mut self.container, &data)?;
         self.dtype = data.data_type();
         if self.element.is_some() {
             self.element = Some(data);
@@ -425,9 +602,12 @@ impl<B: Backend> Elem<B> {
     ///
     /// Returns an error if the backend fails to delete the stored data.
     pub fn clear(&self) -> Result<()> {
-        if let Some(elem) = self.extract() {
+        let mut slot = self.lock();
+        if let Some(elem) = slot.as_ref() {
+            elem.container.check_writable()?;
             DataContainer::delete(&elem.container)?;
         }
+        *slot = None;
         Ok(())
     }
 }
@@ -496,41 +676,89 @@ impl<B: Backend> InnerArrayElem<B> {
         }
     }
 
-    pub(crate) fn save(&mut self, data: ArrayData) -> Result<()> {
-        let new = data.overwrite(std::mem::take(&mut self.container))?;
-        let _ = std::mem::replace(&mut self.container, new);
-        self.dtype = data.data_type();
-        self.shape = data.shape();
+    /// Data frames get `index`, if there is one.
+    fn save(&mut self, data: ArrayData, index: Option<&DataFrameIndex>) -> Result<()> {
+        data.check::<B>()?;
+        let mut draft = Draft::new_single(self.container.store()?);
+        let (group, name) = draft.replace(&self.container.path(), None)?;
+        drop(write_array::<B>(&data, group, &name, index)?);
+        draft.commit([&mut self.container])?;
+        self.refresh()?;
         if self.element.is_some() {
             self.element = Some(data);
         }
         Ok(())
     }
 
+    /// After the stored data changed. Index type can differ between file and memory.
+    fn refresh(&mut self) -> Result<()> {
+        self.dtype = self.container.encoding_type()?;
+        self.shape = ArrayData::get_shape(&self.container)?;
+        Ok(())
+    }
+
+    pub(crate) fn container(&mut self) -> &mut DataContainer<B> {
+        &mut self.container
+    }
+
     /// Set the index of a dataframe element. Other data types are left untouched,
     /// as they do not carry an index.
     pub fn set_index(&mut self, index: &DataFrameIndex) -> Result<()> {
-        if let DataType::DataFrame = self.dtype {
-            ensure!(
-                index.len() == self.shape[0],
-                "cannot set index as the lengths differ"
-            );
-            index.overwrite(&mut self.container)?;
+        let mut draft = Draft::new(self.container.store()?);
+        if let Some(name) = self.stage_index(&mut draft, index)? {
+            draft.commit([&mut self.container])?;
+            self.use_index(&name)?;
         }
         Ok(())
+    }
+
+    /// After the commit of `stage_index`.
+    pub(crate) fn use_index(&mut self, name: &str) -> Result<()> {
+        activate_index(&mut self.container, name)
+    }
+
+    /// Returns the name for `use_index` after the commit. `None`: not a data frame.
+    pub(crate) fn stage_index(
+        &self,
+        draft: &mut Draft<B>,
+        index: &DataFrameIndex,
+    ) -> Result<Option<String>> {
+        if self.dtype != DataType::DataFrame {
+            return Ok(None);
+        }
+        ensure!(
+            index.len() == self.shape[0],
+            "cannot set index as the lengths differ"
+        );
+        index.stage(draft, &self.container).map(Some)
+    }
+
+    fn prepare_select<S>(&self, selection: &[S]) -> Result<()>
+    where
+        S: AsRef<SelectInfoElem>,
+    {
+        match &self.container {
+            DataContainer::Group(group) if self.element.is_none() => {
+                group.prepare_select(selection)
+            }
+            _ => Ok(()),
+        }
     }
 
     pub fn select<S>(&mut self, selection: &[S]) -> Result<ArrayData>
     where
         S: AsRef<SelectInfoElem>,
     {
+        self.prepare_select(selection)?;
         let ndim = self.shape().ndim();
         if selection.iter().take(ndim).all(|x| x.as_ref().is_full()) {
             self.data()
         } else {
             match self.element.as_ref() {
                 Some(data) => data.try_select(selection),
-                None => ArrayData::read_select(&self.container, selection),
+                None => {
+                    ArrayData::read_select_as(&self.container, self.dtype, &self.shape, selection)
+                }
             }
         }
     }
@@ -554,6 +782,7 @@ impl<B: Backend> InnerArrayElem<B> {
         ArrayData: ArrayConvert<D>,
         S: AsRef<SelectInfoElem>,
     {
+        self.prepare_select(selection)?;
         let ndim = self.shape().ndim();
         let full = selection.iter().take(ndim).all(|x| x.as_ref().is_full());
         match (self.element.as_ref(), full) {
@@ -564,37 +793,106 @@ impl<B: Backend> InnerArrayElem<B> {
         }
     }
 
-    pub(crate) fn subset<S>(&mut self, selection: &[S]) -> Result<()>
+    /// Write the selected part to `draft`. Data frames get `index`, if there is one.
+    /// After the commit, call `finish_subset` with the returned data.
+    pub(crate) fn stage_subset<S>(
+        &self,
+        draft: &mut Draft<B>,
+        selection: &[S],
+        index: Option<&DataFrameIndex>,
+    ) -> Result<Option<ArrayData>>
     where
         S: AsRef<SelectInfoElem>,
     {
+        self.prepare_select(selection)?;
         let data = match self.element.as_ref() {
             Some(data) => data.try_select(selection)?,
             None => ArrayData::read_select(&self.container, selection)?,
         };
-
-        self.shape = data.shape();
-        let new = data.overwrite(std::mem::take(&mut self.container))?;
-        let _ = std::mem::replace(&mut self.container, new);
-        if self.element.is_some() {
-            self.element = Some(data);
-        }
-        Ok(())
+        let (group, name) = draft.replace(&self.container.path(), None)?;
+        write_array::<B>(&data, group, &name, index)?;
+        Ok(self.element.is_some().then_some(data))
     }
 
-    pub(crate) fn subset_axis<S>(&mut self, axis: usize, selection: S) -> Result<()>
-    where
-        S: AsRef<SelectInfoElem>,
-    {
-        let full = SelectInfoElem::full();
-        let slice = selection
-            .as_ref()
-            .set_axis(axis, self.shape().ndim(), &full);
-        self.subset(slice.as_slice())
+    pub(crate) fn finish_subset(&mut self, cached: Option<ArrayData>) -> Result<()> {
+        self.element = cached;
+        self.refresh()
+    }
+}
+
+/// Data frames get `index`, if there is one.
+pub(crate) fn write_array<B: Backend>(
+    data: &ArrayData,
+    group: &B::Group,
+    name: &str,
+    index: Option<&DataFrameIndex>,
+) -> Result<DataContainer<B>> {
+    match (data, index) {
+        (ArrayData::DataFrame(data), Some(index)) => {
+            ensure!(
+                index.len() == data.height(),
+                "cannot set index as the lengths differ"
+            );
+            write_indexed(data, group, name, index, &Categories::default())
+        }
+        _ => data.write(group, name),
     }
 }
 
 pub type ArrayElem<B> = Slot<InnerArrayElem<B>>;
+
+impl<B: Backend> ArrayElem<B> {
+    /// Replace the data. Data frames get `index`, if there is one.
+    ///
+    /// The old data stays if this fails, except without [`keeps_old`]: then the slot can be empty.
+    pub(crate) fn save(&self, data: ArrayData, index: Option<&DataFrameIndex>) -> Result<()> {
+        let mut slot = self.lock();
+        let elem = slot.as_mut().context("accessing an empty slot")?;
+        let (store, path) = (elem.container.store()?, elem.container.path());
+        let target = path.to_str().context("non-UTF-8 path")?;
+        if keeps_old() || !store.writes_twice(target.trim_matches('/')) {
+            return elem.save(data, index);
+        }
+
+        elem.container.check_writable()?;
+        data.check::<B>()?;
+        let (folder, name) = target.rsplit_once('/').context("no parent")?;
+        let parent = store.open_group(if folder.is_empty() { "/" } else { folder })?;
+        let (is_cached, cache_enabled) = (elem.element.is_some(), elem.cache_enabled);
+        DataContainer::delete(&elem.container)?;
+        // Closed, so that its space is used again
+        *slot = None;
+        let write = |group: &B::Group, name: &str| write_array(&data, group, name, index);
+        let new = add(&parent, name, write)
+            .with_context(|| format!("{target} is missing now, as its old data was not kept"))?;
+        let mut new = Self::try_from(new)?.extract();
+        if let Some(elem) = &mut new {
+            elem.cache_enabled = cache_enabled;
+            elem.element = is_cached.then_some(data);
+        }
+        *slot = new;
+        Ok(())
+    }
+
+    /// Replace the data with what `write` writes. It stays if this fails.
+    /// `write` can read it, as it is not locked meanwhile.
+    pub(crate) fn replace_with(
+        &self,
+        write: impl FnOnce(&B::Group, &str) -> Result<DataContainer<B>>,
+    ) -> Result<()> {
+        let (store, path) = {
+            let x = self.inner()?;
+            (x.container.store()?, x.container.path())
+        };
+        let mut draft = Draft::new_single(store);
+        let (group, name) = draft.replace(&path, None)?;
+        drop(write(group, &name)?);
+        let mut x = self.inner()?;
+        draft.commit([&mut x.container])?;
+        x.element = None;
+        x.refresh()
+    }
+}
 
 /// Container holding matrix data types.
 impl<B: Backend> TryFrom<DataContainer<B>> for ArrayElem<B> {
@@ -620,9 +918,12 @@ impl<B: Backend> ArrayElem<B> {
     ///
     /// Returns an error if the backend fails to delete the stored data.
     pub fn clear(&self) -> Result<()> {
-        if let Some(elem) = self.extract() {
+        let mut slot = self.lock();
+        if let Some(elem) = slot.as_ref() {
+            elem.container.check_writable()?;
             DataContainer::delete(&elem.container)?;
         }
+        *slot = None;
         Ok(())
     }
 
@@ -764,41 +1065,41 @@ impl<B: Backend> StackedDataFrame<B> {
     where
         S: AsRef<SelectInfoElem>,
     {
-        let (indices, mapping) = self.index.split_select(selection[0].as_ref());
-        let dfs = self
+        let shape = (self.height(), self.width()).into();
+        let bounds = SelectInfoBounds::new(&selection, &shape)?;
+        let names: Vec<_> = bounds.as_ref()[1]
+            .iter()
+            .map(|i| &self.column_names[i])
+            .collect();
+        let full = SelectInfoElem::full();
+        let rows = selection.first().map_or(&full, AsRef::as_ref);
+        let (parts, mapping) = self.index.split_select(rows);
+        let select_part = |(i, el): (usize, &DataFrameElem<B>)| {
+            let rows = parts.get(&i)?.clone();
+            let select = || {
+                let mut el = el.inner()?;
+                let df = el.data()?;
+                // Files can have more columns, in another order.
+                let columns = names
+                    .iter()
+                    .map(|name| df.try_get_column_index(name))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Selectable::try_select(df, &[rows, columns.into()])
+            };
+            Some(select())
+        };
+        let df = self
             .elems
             .iter()
             .enumerate()
-            .filter_map(|(i, el)| {
-                indices.get(&i).and_then(|idx| {
-                    let select: SmallVec<[_; 3]> = std::iter::once(idx)
-                        .chain(selection[1..].iter().map(AsRef::as_ref))
-                        .collect();
-                    el.lock()
-                        .as_mut()
-                        .map(|x| x.select(select.as_slice()).map(IntoLazy::lazy))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let df = concat(
-            &dfs,
-            UnionArgs {
-                parallel: true,
-                rechunk: true,
-                ..Default::default()
-            },
-        )?
-        .collect()?;
-        if let Some(m) = mapping {
-            let select: SmallVec<[SelectInfoElem; 3]> = std::iter::once(m.into())
-                .chain(std::iter::repeat_n(
-                    (..).into(),
-                    selection.as_ref().len() - 1,
-                ))
-                .collect();
-            Selectable::try_select(&df, select.as_slice())
-        } else {
-            Ok(df)
+            .filter_map(select_part)
+            .process_results(|dfs| <DataFrame as Stackable>::vstack(dfs))??;
+        // `rechunk_mut_par` uses the thread pool of polars, which hangs in forked processes.
+        let columns = run_isolated(|| df.columns().par_iter().map(Column::rechunk).collect());
+        let df = DataFrame::new(df.height(), columns)?;
+        match mapping {
+            Some(m) => Selectable::select_axis(&df, 0, SelectInfoElem::from(reverse_mapping(m))),
+            None => Ok(df),
         }
     }
 
@@ -868,11 +1169,12 @@ impl<B: Backend> InnerStackedArrayElem<B> {
         D: TryFrom<ArrayData>,
         <D as TryFrom<ArrayData>>::Error: Into<anyhow::Error>,
     {
-        let arrays: Vec<_> = self
-            .elems
-            .par_iter()
-            .map(|x| x.inner()?.data())
-            .collect::<Result<_>>()?;
+        let arrays: Vec<_> = run_on_elements(|| {
+            self.elems
+                .par_iter()
+                .map(|x| x.inner()?.data())
+                .collect::<Result<_>>()
+        })?;
         Stackable::vstack(arrays.into_iter())?
             .try_into()
             .map_err(Into::into)
@@ -972,19 +1274,20 @@ impl<B: Backend> InnerStackedArrayElem<B> {
         <D as TryFrom<ArrayData>>::Error: Into<anyhow::Error>,
     {
         let (indices, mapping, rest) = self.split_selection(selection)?;
-        let arrays: Vec<ArrayData> = self
-            .elems
-            .par_iter()
-            .enumerate()
-            .flat_map(|(i, el)| {
-                indices.get(&i).map(|idx| {
-                    let select: SmallVec<[_; 3]> = std::iter::once(idx)
-                        .chain(rest.iter().map(AsRef::as_ref))
-                        .collect();
-                    el.inner()?.select(select.as_slice())
+        let arrays: Vec<ArrayData> = run_on_elements(|| {
+            self.elems
+                .par_iter()
+                .enumerate()
+                .flat_map(|(i, el)| {
+                    indices.get(&i).map(|idx| {
+                        let select: SmallVec<[_; 3]> = std::iter::once(idx)
+                            .chain(rest.iter().map(AsRef::as_ref))
+                            .collect();
+                        el.inner()?.select(select.as_slice())
+                    })
                 })
-            })
-            .collect::<Result<_>>()?;
+                .collect::<Result<_>>()
+        })?;
         Self::restore_order(Stackable::vstack(arrays.into_iter())?, mapping)
     }
 
@@ -1004,6 +1307,16 @@ impl<B: Backend> InnerStackedArrayElem<B> {
                 x.disable_cache();
             }
         }
+    }
+}
+
+/// Index types of sparse matrices can differ, stacking makes them the same.
+fn can_stack(a: DataType, b: DataType) -> bool {
+    use DataType::{CscMatrix, CsrMatrix};
+    match (a, b) {
+        (CsrMatrix { dtype: a, .. }, CsrMatrix { dtype: b, .. })
+        | (CscMatrix { dtype: a, .. }, CscMatrix { dtype: b, .. }) => a == b,
+        _ => a == b,
     }
 }
 
@@ -1043,7 +1356,10 @@ impl<B: Backend> StackedArrayElem<B> {
             .iter()
             .map(|x| {
                 let x = x.inner()?;
-                ensure!(x.dtype() == dtype, "all elements must have the same dtype");
+                ensure!(
+                    can_stack(x.dtype(), dtype),
+                    "all elements must have the same dtype"
+                );
                 ensure!(
                     x.shape().ndim() == shape.ndim()
                         && x.shape().as_ref()[1..] == shape.as_ref()[1..],
@@ -1138,6 +1454,7 @@ impl<B: Backend, D> ChunkedArrayElem<B, D> {
         chunk_size: usize,
         read: fn(&mut InnerArrayElem<B>, std::ops::Range<usize>) -> Result<D>,
     ) -> Result<Self> {
+        ensure!(chunk_size > 0, "the chunk size must be at least 1");
         let num_items = elem.inner()?.shape()[0];
         Ok(Self {
             elem,

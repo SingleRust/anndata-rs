@@ -419,11 +419,59 @@ fn build_compressed<T, N>(
     (new_indptr, new_indices, new_data)
 }
 
+/// Sorts the entries of a slot by position. Marking the positions and reading them in order
+/// takes no comparisons, so it is several times faster for slots with many entries.
+struct PositionSorter {
+    /// A bit for each position, all 0 between slots.
+    marks: Vec<u64>,
+    /// Where the value of a marked position is.
+    sources: Vec<usize>,
+}
+
+impl PositionSorter {
+    fn new(n_positions: usize) -> Self {
+        Self {
+            marks: vec![0; n_positions.div_ceil(64)],
+            sources: vec![0; n_positions],
+        }
+    }
+
+    fn sort(&mut self, entries: &mut [(usize, usize)]) {
+        // All marks have to be read
+        if entries.len() < self.marks.len() / 8 {
+            entries.sort_unstable();
+            return;
+        }
+        let mut is_unique = true;
+        for &(position, source) in entries.iter() {
+            let (mark, bit) = (&mut self.marks[position / 64], 1 << (position % 64));
+            is_unique &= *mark & bit == 0;
+            *mark |= bit;
+            self.sources[position] = source;
+        }
+        if !is_unique {
+            self.marks.fill(0);
+            entries.sort_unstable();
+            return;
+        }
+        let mut entries = entries.iter_mut();
+        for (i, mark) in self.marks.iter_mut().enumerate() {
+            let mut bits = std::mem::take(mark);
+            while bits != 0 {
+                let position = i * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let entry = entries.next().expect("as many entries as marks");
+                *entry = (position, self.sources[position]);
+            }
+        }
+    }
+}
+
 /// Selects along the minor axis through a lookup from an original minor
 /// index to its output position(s).
 ///
 /// Generic over `positions` so each [`MinorLookup`] variant gets its own
-/// monomorphised loop. A monotonic selection (`sorted`) emits already-sorted
+/// monomorphised loop. A monotonic selection (without `sorter`) emits already-sorted
 /// runs; otherwise each slot is gathered into a workspace and sorted.
 fn select_by_lookup<N, T, I>(
     indptr: &[u64],
@@ -431,7 +479,7 @@ fn select_by_lookup<N, T, I>(
     data: &[N],
     major_bounds: &SelectInfoElemBounds,
     capacity: usize,
-    sorted: bool,
+    mut sorter: Option<PositionSorter>,
     positions: impl Fn(usize) -> I,
 ) -> (Vec<u64>, Vec<T>, Vec<N>)
 where
@@ -439,32 +487,28 @@ where
     T: SpIndex,
     I: IntoIterator<Item = usize>,
 {
-    let mut workspace: Vec<(usize, N)> = Vec::new();
+    // With the position in `data`
+    let mut workspace: Vec<(usize, usize)> = Vec::new();
     build_compressed(
         indptr,
         major_bounds,
         capacity,
         |range, new_indices, new_data| {
-            if sorted {
+            if let Some(sorter) = &mut sorter {
+                workspace.clear();
+                for j in range {
+                    let positions = positions(indices[j].index()).into_iter();
+                    workspace.extend(positions.map(|pos| (pos, j)));
+                }
+                sorter.sort(&mut workspace);
+                new_indices.extend(workspace.iter().map(|x| -> T { SpIndex::from_usize(x.0) }));
+                new_data.extend(workspace.iter().map(|x| data[x.1].clone()));
+            } else {
                 for j in range {
                     for pos in positions(indices[j].index()) {
                         new_indices.push(SpIndex::from_usize(pos));
                         new_data.push(data[j].clone());
                     }
-                }
-            } else {
-                workspace.clear();
-                for j in range {
-                    workspace.extend(
-                        positions(indices[j].index())
-                            .into_iter()
-                            .map(|pos| (pos, data[j].clone())),
-                    );
-                }
-                workspace.sort_unstable_by_key(|x| x.0);
-                for (pos, val) in workspace.drain(..) {
-                    new_indices.push(SpIndex::from_usize(pos));
-                    new_data.push(val);
                 }
             }
         },
@@ -539,6 +583,7 @@ where
 
     let estimate = estimate_output_nnz(nnz_scanned, minor_bounds.len(), minor_dim);
     let sorted = minor_bounds.is_monotonic();
+    let sorter = (!sorted).then(|| PositionSorter::new(minor_bounds.len()));
     match MinorLookup::build(minor_bounds, minor_dim, nnz_scanned) {
         // Duplicate-free, so at most one output per source nonzero.
         MinorLookup::Dense(table) => select_by_lookup(
@@ -547,7 +592,7 @@ where
             data,
             major_bounds,
             estimate,
-            sorted,
+            sorter,
             |idx| {
                 let pos = table[idx];
                 (pos != NOT_SELECTED).then_some(pos as usize)
@@ -559,7 +604,7 @@ where
             data,
             major_bounds,
             estimate,
-            sorted,
+            sorter,
             |idx| map.get(&idx).into_iter().flatten().copied(),
         ),
     }
@@ -615,53 +660,43 @@ impl<N: BackendData, T: BackendData + SpIndex + ToPrimitive + num::Integer + num
 impl<N: BackendData + std::fmt::Debug, T: BackendData + SpIndex + num::Integer + num::FromPrimitive>
     Stackable for CsMatI<N, T, u64>
 {
-    fn vstack<I: Iterator<Item = Self>>(iter: I) -> anyhow::Result<Self> {
-        let mut iter = iter.peekable();
-        let first = iter.peek().ok_or(anyhow::anyhow!("Empty iterator"))?;
-        let is_csr = first.is_csr();
-        let cols = first.cols();
-
-        if !is_csr {
-            bail!("vstack is only implemented for CSR matrices");
+    fn vstack<I: Iterator<Item = Self>>(mut iter: I) -> anyhow::Result<Self> {
+        fn check<N, T: SpIndex>(m: &CsMatI<N, T, u64>, n_cols: usize) -> anyhow::Result<()> {
+            ensure!(m.is_csr(), "vstack is only implemented for CSR matrices");
+            ensure!(
+                m.cols() == n_cols,
+                "Cannot vstack matrices with different number of columns"
+            );
+            ensure!(
+                m.indptr().as_slice().is_some(),
+                "vstack can only handle contiguous indptr"
+            );
+            Ok(())
         }
 
-        let mut new_rows = 0;
-        let mut new_indptr = Vec::new();
-        let mut new_indices = Vec::new();
-        let mut new_data = Vec::new();
-        let mut current_nnz: u64 = 0;
-        new_indptr.push(0);
-
+        let first = iter.next().context("Empty iterator")?;
+        let (mut n_rows, n_cols) = first.shape();
+        check(&first, n_cols)?;
+        let (mut indptr, mut indices, mut data) = first.into_raw_storage();
         for m in iter {
-            if !m.is_csr() {
-                bail!("Cannot vstack matrices with different layouts (CSR vs CSC)");
-            }
-            if m.cols() != cols {
-                bail!("Cannot vstack matrices with different number of columns");
-            }
-            new_rows += m.rows();
-
-            let indptr = m.indptr();
-            let indptr_slice = indptr
-                .as_slice()
-                .context("vstack can only handle contiguous indptr")?;
-            new_indptr.reserve(indptr_slice.len().saturating_sub(1));
-            new_indices.reserve(m.nnz());
-            new_data.reserve(m.nnz());
-            for &p in &indptr_slice[1..] {
-                new_indptr.push(current_nnz + p);
-            }
-            current_nnz += m.nnz() as u64;
-            new_indices.extend_from_slice(m.indices());
-            new_data.extend_from_slice(m.data());
+            check(&m, n_cols)?;
+            n_rows += m.rows();
+            let start = indices.len() as u64;
+            let (new_indptr, new_indices, new_data) = m.into_raw_storage();
+            indptr.extend(new_indptr[1..].iter().map(|x| start + x));
+            indices.extend_from_slice(&new_indices);
+            data.extend_from_slice(&new_data);
         }
-
-        Ok(CsMatI::new(
-            (new_rows, cols),
-            new_indptr,
-            new_indices,
-            new_data,
-        ))
+        // SAFETY: the rows of valid matrices with as many columns.
+        Ok(unsafe {
+            CsMatI::new_unchecked(
+                CompressedStorage::CSR,
+                (n_rows, n_cols),
+                indptr,
+                indices,
+                data,
+            )
+        })
     }
 }
 
@@ -1135,6 +1170,65 @@ mod sparse_tests {
 
             let selected = TriMatI::from(&nc.try_select(&info).unwrap()).to_csr::<u64>();
             assert_matches_dense(&selected, &expected, cols.len());
+        }
+    }
+
+    /// Short and long rows, which are sorted in different ways, also with values for the same place.
+    #[test]
+    fn test_select_in_another_order() {
+        const N_COLS: usize = 3000;
+        let mut state = 1_usize;
+        let mut random = |n: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % n
+        };
+        for has_duplicates in [false, true] {
+            let mut rows: Vec<Vec<(usize, usize)>> = Vec::new();
+            for n in [0, 1, 4, 5, 6, 7, 100, 2000, 3, 1000] {
+                let columns = (0..n).map(|_| random(N_COLS));
+                let columns: Vec<_> = if has_duplicates {
+                    columns.collect()
+                } else {
+                    let columns: std::collections::BTreeSet<_> = columns.collect();
+                    columns.into_iter().collect()
+                };
+                rows.push(columns.into_iter().map(|x| (x, random(1000))).collect());
+            }
+            let ends = rows.iter().scan(0, |n, x| {
+                *n += x.len() as u64;
+                Some(*n)
+            });
+            let matrix = CsrNonCanonical::from_csr_data(
+                rows.len(),
+                N_COLS,
+                std::iter::once(0).chain(ends).collect(),
+                rows.iter().flatten().map(|x| x.0 as u64).collect(),
+                rows.iter().flatten().map(|x| x.1).collect(),
+            )
+            .unwrap();
+            let mut order: Vec<usize> = (0..N_COLS).collect();
+            for i in (1..N_COLS).rev() {
+                order.swap(i, random(i + 1));
+            }
+            for n_selected in [N_COLS, 700] {
+                let order = &order[..n_selected];
+                let found = matrix
+                    .try_select(&[SelectInfoElem::full(), SelectInfoElem::from(order.to_vec())])
+                    .unwrap();
+                let (indptr, indices, values) = found.csr_data();
+                for (i, row) in rows.iter().enumerate() {
+                    let position =
+                        |x: &(usize, usize)| Some((order.iter().position(|i| *i == x.0)?, x.1));
+                    let mut expected: Vec<_> = row.iter().filter_map(position).collect();
+                    expected.sort_by_key(|x| x.0);
+                    let range = to_usize(indptr[i])..to_usize(indptr[i + 1]);
+                    let indices = indices[range.clone()].iter().map(|x| to_usize(*x));
+                    let found: Vec<_> = indices.zip(values[range].iter().copied()).collect();
+                    assert_eq!(found, expected, "row {i}");
+                }
+            }
         }
     }
 

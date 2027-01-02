@@ -104,6 +104,135 @@ def test_same_as_python(tmp_path, join, source, target, names, array):
         np.testing.assert_array_equal(found, wanted)
 
 
+def assert_same_matrix(found, expected):
+    assert type(found) is type(expected)
+    assert found.dtype == expected.dtype
+    if isinstance(found, np.ndarray):
+        np.testing.assert_array_equal(found, expected)
+        return
+    found.check_format()
+    assert found.indices.dtype == expected.indices.dtype
+    for name in ("indptr", "indices", "data"):
+        np.testing.assert_array_equal(getattr(found, name), getattr(expected, name))
+
+
+def to_matrix(x, kind):
+    """`x` as users can have it: some of these can't be stacked as they are."""
+    m = csr_matrix(x)
+    match kind:
+        case "dense":
+            return x
+        case "fortran":
+            return np.asfortranarray(x)
+        case "gaps":
+            return np.repeat(x, 2, axis=1)[:, ::2]
+        case "int64":
+            m.indices, m.indptr = m.indices.astype("int64"), m.indptr.astype("int64")
+        case "unused":
+            # There can be more at the end than `indptr` says
+            m.data = np.concatenate([m.data, [7, 7]]).astype(m.dtype)
+            m.indices = np.concatenate([m.indices, [0, 0]]).astype(m.indices.dtype)
+        case "unsorted":
+            for start, end in zip(m.indptr[:-1], m.indptr[1:], strict=True):
+                m.data[start:end] = m.data[start:end][::-1].copy()
+                m.indices[start:end] = m.indices[start:end][::-1].copy()
+            m.has_sorted_indices = m.has_canonical_format = False
+    return m
+
+
+@pytest.mark.parametrize(
+    "dtype", ["float32", "float64", "int8", "int64", "uint16", "bool"]
+)
+@pytest.mark.parametrize(
+    "kind", ["csr", "int64", "unused", "unsorted", "dense", "fortran", "gaps", "mixed"]
+)
+def test_same_genes_in_memory(dtype, kind):
+    rng = np.random.default_rng(0)
+    parts = [(rng.random((n, 30)) < 0.3).astype(dtype) for n in (5, 0, 1, 40)]
+    parts[3] = (parts[3] * rng.integers(1, 9, parts[3].shape)).astype(dtype)
+    parts[3][7] = 0
+    kinds = ["csr", "unsorted", "int64", "csr"] if kind == "mixed" else [kind] * 4
+    inputs = []
+    for i, (x, one) in enumerate(zip(parts, kinds, strict=True)):
+        adata = ad.AnnData(to_matrix(x, one), layers={"l": to_matrix(x, one)})
+        adata.var_names = [f"g{j}" for j in range(30)]
+        adata.obs_names = [f"c{i}_{j}" for j in range(len(x))]
+        adata.obsm["o"] = to_matrix(x[:, :3], one)
+        adata.obsm["three"] = np.stack([x, x], axis=2)
+        inputs.append(adata)
+    before = [[y.copy() for y in (x.X, x.layers["l"], x.obsm["o"])] for x in inputs]
+
+    out = concat(inputs)
+    assert out.shape == (46, 30)
+    assert list(out.obs_names) == [name for x in inputs for name in x.obs_names]
+    assert list(out.var_names) == list(inputs[0].var_names)
+    x = np.concatenate(parts)
+    np.testing.assert_array_equal(out.obsm["three"], np.stack([x, x], axis=2))
+    is_dense = kind in {"dense", "fortran", "gaps"}
+    for found, wanted in [(out.X, x), (out.layers["l"], x), (out.obsm["o"], x[:, :3])]:
+        if kind in {"unsorted", "mixed"}:
+            np.testing.assert_array_equal(found.toarray(), wanted)
+            # Arrays in `obsm` stay as they are
+            assert found.has_sorted_indices or found is out.obsm["o"]
+        else:
+            assert_same_matrix(found, wanted if is_dense else csr_matrix(wanted))
+
+    # Not the same memory, also for a single object
+    for result in (out, concat(inputs[:1])):
+        for y in (result.X, result.layers["l"], result.obsm["o"]):
+            (y if is_dense else y.data)[...] = 0
+    for adata, old in zip(inputs, before, strict=True):
+        for y, was in zip(
+            (adata.X, adata.layers["l"], adata.obsm["o"]), old, strict=True
+        ):
+            np.testing.assert_array_equal(
+                *(z if is_dense else z.toarray() for z in (y, was))
+            )
+
+
+@pytest.mark.parametrize("join", ["inner", "outer"])
+@pytest.mark.parametrize("target", [None, "b.h5ad", "b.zarr"])
+@pytest.mark.parametrize("kind", ["csr", "unsorted", "dense", "fortran"])
+def test_other_genes(tmp_path, join, target, kind):
+    """Some of the same lists of genes, others in another order or with other genes."""
+    rng = np.random.default_rng(0)
+    first = [f"g{i}" for i in range(20)]
+    lists = [
+        first,
+        first,
+        first[::-1],
+        first[5:],
+        [*rng.permutation(first)[:12], "a", "b"],
+    ]
+    inputs = []
+    for i, names in enumerate(lists):
+        x = rng.integers(0, 3, (6, len(names))).astype("float32")
+        adata = ad.AnnData(to_matrix(x, kind), layers={"l": to_matrix(x * 2, kind)})
+        adata.var_names = names
+        adata.obs_names = [f"c{i}_{j}" for j in range(6)]
+        adata.var["same"] = [f"about {name}" for name in names]
+        adata.var["group"] = pd.Categorical([name[-1] for name in names])
+        adata.var["number"] = [int(name[1:] or -1) for name in names]
+        inputs.append(adata)
+    expected = ad.concat(inputs, join=join, fill_value=0)
+
+    out = concat(inputs, join=join, file=target and tmp_path / target)
+    if target:
+        out.close()
+        out = read(tmp_path / target, backed=None)
+    names = [x for x in first if all(x in y for y in lists)]
+    assert list(out.var_names) == (names if join == "inner" else [*first, "a", "b"])
+    expected = expected[:, list(out.var_names)]
+    for found, wanted in [(out.X, expected.X), (out.layers["l"], expected.layers["l"])]:
+        found, wanted = (
+            x if isinstance(x, np.ndarray) else x.toarray() for x in (found, wanted)
+        )
+        np.testing.assert_array_equal(found, wanted)
+    assert list(out.var["same"]) == [f"about {name}" for name in out.var_names]
+    assert list(out.var["group"]) == [name[-1] for name in out.var_names]
+    assert list(out.var["number"]) == [int(name[1:] or -1) for name in out.var_names]
+
+
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_concat(tmp_path, backend):
     adata1 = AnnData(filename=h5ad(tmp_path), backend=backend)

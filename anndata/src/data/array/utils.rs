@@ -20,7 +20,7 @@ pub enum FormatError {
     NonmonotonicMinorIndices,
     DuplicateEntry,
 }
-use ndarray::{Array2, ArrayD, ArrayView, ArrayViewD, Axis, RemoveAxis};
+use ndarray::{ArrayD, ArrayView, ArrayViewD, Axis, RemoveAxis};
 use smallvec::SmallVec;
 
 use super::CsrNonCanonical;
@@ -398,29 +398,6 @@ where
     indptr.push(nnz);
 
     (num_rows, num_cols, indptr, indices, data)
-}
-
-pub(crate) fn array_major_minor_index<T: Clone>(
-    major_idx: &[Option<usize>],
-    minor_idx: &[Option<usize>],
-    data: &Array2<T>,
-    fill_value: &T,
-) -> Array2<T> {
-    Array2::from_shape_fn((major_idx.len(), minor_idx.len()), |(i, j)| {
-        if let (Some(i), Some(j)) = (major_idx[i], minor_idx[j]) {
-            data[(i, j)].clone()
-        } else {
-            fill_value.clone()
-        }
-    })
-}
-
-pub(crate) fn array_major_minor_index_default<T: Default + Clone>(
-    major_idx: &[Option<usize>],
-    minor_idx: &[Option<usize>],
-    data: &Array2<T>,
-) -> Array2<T> {
-    array_major_minor_index(major_idx, minor_idx, data, &T::default())
 }
 
 pub(crate) fn alloc_block_size_with_shape(shape: &Shape, total: usize) -> Shape {

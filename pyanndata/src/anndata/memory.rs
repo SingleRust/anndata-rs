@@ -1,9 +1,10 @@
 use crate::data::{
     PyArrayData, PyData, isinstance_of_arr, isinstance_of_csc, isinstance_of_csr,
-    isinstance_of_pyanndata,
+    isinstance_of_pyanndata, stack,
 };
 
 use anndata::backend::{DataType, ScalarType};
+use anndata::concat::Field;
 use anndata::data::{
     ArrayChunk, ArrayConvert, CategoricalArray, DataFrameIndex, ReadableArray, SelectInfoElem,
     SelectInfoElemBounds, Shape, Stackable, Table,
@@ -140,6 +141,43 @@ impl<'py> PyAnnData<'py> {
         Self::copy_from(py, inner, inner, None, |field| {
             partial.is_empty() || partial.contains(field)
         })
+    }
+
+    /// Put the arrays of `parts` below each other, without a copy in Rust. `false` if that is not possible.
+    pub(crate) fn stack(&self, parts: &[Self], field: Field<'_>) -> Result<bool> {
+        let arrays = parts.iter().map(|x| match field {
+            Field::X => x.getattr("X"),
+            Field::Layer(key) => x.getattr("layers")?.get_item(key),
+            Field::Obsm(key) => x.getattr("obsm")?.get_item(key),
+        });
+        let Some(array) = stack(&arrays.collect::<PyResult<Vec<_>>>()?)? else {
+            return Ok(false);
+        };
+        let shape: Vec<usize> = array.getattr("shape")?.extract()?;
+        self.set_n_obs(shape[0])?;
+        match field {
+            Field::X => {
+                self.set_n_vars(shape[1])?;
+                self.setattr("X", array)?;
+            }
+            Field::Layer(key) => {
+                self.set_n_vars(shape[1])?;
+                self.getattr("layers")?.set_item(key, array)?;
+            }
+            Field::Obsm(key) => self.getattr("obsm")?.set_item(key, array)?,
+        }
+        Ok(true)
+    }
+
+    /// Call while there are no rows yet: `names` of `obs` or `var`.
+    fn set_first_names(&self, table: &str, names: Vec<String>) -> Result<()> {
+        // Before 0.10, the number is kept besides the names
+        let number = format!("_n_{table}{}", if table == "var" { "s" } else { "" });
+        if self.hasattr(&number)? {
+            self.setattr(&number, names.len())?;
+        }
+        self.getattr(table)?.setattr("index", names)?;
+        Ok(())
     }
 
     /// Set `obs` or `var`, and keep its index.
@@ -343,13 +381,7 @@ impl<'py> AnnDataOp for PyAnnData<'py> {
         if n == n_obs {
             Ok(())
         } else if n == 0 {
-            // Before 0.10, the number is kept besides the names
-            if self.0.hasattr("_n_obs")? {
-                self.0.setattr("_n_obs", n_obs)?;
-            }
-            let index = (0..n_obs).map(|x| x.to_string()).collect::<Vec<_>>();
-            self.0.getattr("obs")?.setattr("index", index)?;
-            Ok(())
+            self.set_first_names("obs", (0..n_obs).map(|x| x.to_string()).collect())
         } else {
             bail!("cannot set n_obs unless n_obs == 0")
         }
@@ -360,13 +392,7 @@ impl<'py> AnnDataOp for PyAnnData<'py> {
         if n == n_vars {
             Ok(())
         } else if n == 0 {
-            // Before 0.10, the number is kept besides the names
-            if self.0.hasattr("_n_vars")? {
-                self.0.setattr("_n_vars", n_vars)?;
-            }
-            let index = (0..n_vars).map(|x| x.to_string()).collect::<Vec<_>>();
-            self.0.getattr("var")?.setattr("index", index)?;
-            Ok(())
+            self.set_first_names("var", (0..n_vars).map(|x| x.to_string()).collect())
         } else {
             bail!("cannot set n_vars unless n_vars == 0")
         }
@@ -376,6 +402,7 @@ impl<'py> AnnDataOp for PyAnnData<'py> {
         Ok(self
             .0
             .getattr("obs_names")?
+            .call_method0("tolist")?
             .extract::<Vec<String>>()?
             .into())
     }
@@ -383,11 +410,15 @@ impl<'py> AnnDataOp for PyAnnData<'py> {
         Ok(self
             .0
             .getattr("var_names")?
+            .call_method0("tolist")?
             .extract::<Vec<String>>()?
             .into())
     }
 
     fn set_obs_names(&self, index: DataFrameIndex) -> Result<()> {
+        if self.n_obs()? == 0 {
+            return self.set_first_names("obs", index.into_vec());
+        }
         self.set_n_obs(index.len())?;
         if self.getattr("obs")?.getattr("empty")?.is_truthy()? {
             let py = self.py();
@@ -403,6 +434,9 @@ impl<'py> AnnDataOp for PyAnnData<'py> {
         Ok(())
     }
     fn set_var_names(&self, index: DataFrameIndex) -> Result<()> {
+        if self.n_vars()? == 0 {
+            return self.set_first_names("var", index.into_vec());
+        }
         self.set_n_vars(index.len())?;
         if self.getattr("var")?.getattr("empty")?.is_truthy()? {
             let py = self.py();

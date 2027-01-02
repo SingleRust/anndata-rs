@@ -25,7 +25,7 @@ pub use memory::PyAnnData;
 
 use crate::data::{PyArrayData, isinstance_of_pandas, row_names, to_select_elem};
 use anndata;
-use anndata::concat::JoinType;
+use anndata::concat::{JoinType, concat_with};
 use anndata::container::{Inner, Slot};
 use anndata::data::{DataFrameIndex, SelectInfoElem, utils::check_output};
 use anndata::{AnnDataOp, Backend};
@@ -289,7 +289,7 @@ pub fn concat<'py>(
 
     let Some(file) = file else {
         let out = PyAnnData::new(py)?;
-        concat_into(py, adatas, join, label, keys, &out)?;
+        concat_into(py, adatas, join, label, keys, &out, Some(&out))?;
         return Ok(out.into_pyobject(py)?);
     };
     for adata in &adatas {
@@ -299,7 +299,7 @@ pub fn concat<'py>(
     }
     with_backend!(get_backend(&file, backend), B => {
         let out = anndata::AnnData::<B>::new(file)?;
-        concat_into(py, adatas, join, label, keys, &out)?;
+        concat_into(py, adatas, join, label, keys, &out, None)?;
         Ok(AnnData::from(out).into_pyobject(py)?.into_any())
     })
 }
@@ -311,6 +311,8 @@ fn concat_into(
     label: Option<&str>,
     keys: Option<&[String]>,
     out: &impl AnnDataOp,
+    // `out`, if it is in memory
+    in_memory: Option<&PyAnnData<'_>>,
 ) -> Result<()> {
     let Some(first) = adatas.first() else {
         return Ok(());
@@ -320,7 +322,9 @@ fn concat_into(
             .into_iter()
             .map(|x| x.extract::<PyAnnData>(py))
             .collect::<PyResult<Vec<_>>>()?;
-        return anndata::concat::concat(&adatas, join, label, keys, out);
+        return concat_with(&adatas, join, label, keys, out, |field| {
+            in_memory.map_or(Ok(false), |out| out.stack(&adatas, field))
+        });
     };
     let adatas = adatas
         .into_iter()

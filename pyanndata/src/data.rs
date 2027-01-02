@@ -2,6 +2,7 @@ mod array;
 mod instance;
 mod slice;
 
+pub(crate) use array::stack;
 pub(crate) use instance::*;
 use pyo3_polars::PyDataFrame;
 pub use slice::{to_select_elem, to_select_info};

@@ -1,19 +1,19 @@
-use crate::data::utils::array_major_minor_index_default;
 use crate::data::utils::to_usize;
 use crate::data::{
     ArrayData, CsrNonCanonical, Data, DataFrameIndex, DynArray, DynCsrNonCanonical,
-    DynIndSparseMatrix, DynSparseMatrix, Element,
+    DynIndSparseMatrix, DynSparseMatrix, Element, SelectInfoElem,
 };
-use crate::{AnnDataOp, ArrayElemOp, AxisArraysOp, ElemCollectionOp, HasShape};
+use crate::{AnnDataOp, ArrayElemOp, AxisArraysOp, ElemCollectionOp, HasShape, Selectable};
 use anyhow::{Context, Result, bail, ensure};
 use indexmap::IndexSet;
 use itertools::Itertools;
 use log::warn;
 use mitsein::slice1::Slice1;
+use ndarray::{Array2, Ix2};
 use polars::chunked_array::builder::CategoricalChunkedBuilder;
 use polars::frame::DataFrame;
 use polars::functions::concat_df_diagonal;
-use polars::prelude::{AnyValue, Categorical32Type, Column, DataType, NamedFrom};
+use polars::prelude::{Categorical32Type, Column, DataType, IdxCa, IdxSize, NamedFrom};
 use polars::series::{IntoSeries, Series};
 use sprs::{CsMatI, SpIndex};
 
@@ -47,32 +47,109 @@ pub fn concat<A: AnnDataOp, O: AnnDataOp, S: ToString>(
     keys: Option<&[S]>,
     out: &O,
 ) -> Result<()> {
+    concat_with(adatas, join, label, keys, out, |_| Ok(false))
+}
+
+/// An array that [`concat_with`] puts together from its parts.
+#[derive(Debug, Clone, Copy)]
+pub enum Field<'a> {
+    X,
+    Layer(&'a str),
+    Obsm(&'a str),
+}
+
+/// Like [`concat`], with a shortcut for objects whose arrays are all in memory.
+///
+/// `stack` is called for arrays with the same columns in all objects. It puts them below each other
+/// in `out` and returns `true`, or returns `false` to have them read and written one by one.
+///
+/// # Errors
+///
+/// Returns an error for the same reasons as [`concat`], or if `stack` does.
+pub fn concat_with<A: AnnDataOp, O: AnnDataOp, S: ToString>(
+    adatas: &[A],
+    join: JoinType,
+    label: Option<&str>,
+    keys: Option<&[S]>,
+    out: &O,
+    stack: impl Fn(Field<'_>) -> Result<bool>,
+) -> Result<()> {
     let adatas = Slice1::try_from_slice(adatas)
         .map_err(|_| anyhow::anyhow!("need at least one AnnData object to concatenate"))?;
 
-    // Concatenate var_names
-    let common_vars = adatas.iter1().map(|x| {
-        let names = var_names(x)?;
-        let n = names.len();
-        let names: IndexSet<_> = names.into_iter().collect();
-        ensure!(names.len() == n, "the names in 'var' must be unique");
-        Ok(names)
-    });
-    let common_vars: IndexSet<String> = match join {
-        JoinType::Inner => common_vars.reduce(|a, b| Ok(a?.intersection(&b?).cloned().collect())),
-        JoinType::Outer => common_vars.reduce(|a, b| Ok(a?.union(&b?).cloned().collect())),
-    }?;
-    out.set_var_names(common_vars.iter().cloned().collect())?;
+    let (names, vars) = Vars::new(adatas, join)?;
+    out.set_var_names(names.into())?;
 
-    concat_vars(out, adatas, &common_vars)?;
+    concat_vars(out, adatas, &vars)?;
     concat_obs(join, label, keys, out, adatas)?;
-    concat_x(out, adatas, &common_vars)?;
-    concat_obsm(out, adatas)?;
+    concat_x(out, adatas, &vars, &stack)?;
+    concat_obsm(out, adatas, &stack)?;
     concat_obsp(out, adatas)?;
-    concat_layers(out, adatas, &common_vars)?;
+    concat_layers(out, adatas, &vars, &stack)?;
     merge_uns(out, adatas)?;
 
     Ok(())
+}
+
+/// Where the objects have the joined names of `var`.
+struct Vars {
+    n_names: usize,
+    /// Of the joined names in each different list of names. `None`: the same names in the same order.
+    positions: Vec<Option<Vec<Option<usize>>>>,
+    /// Which of these lists each object has.
+    lists: Vec<usize>,
+}
+
+impl Vars {
+    /// Also returns the joined names.
+    fn new<A: AnnDataOp>(adatas: &Slice1<A>, join: JoinType) -> Result<(Vec<String>, Self)> {
+        let mut different: Vec<IndexSet<String>> = Vec::new();
+        let mut lists = Vec::new();
+        for adata in adatas {
+            let names = var_names(adata)?.into_vec();
+            let known = different.iter().position(|x| x.iter().eq(&names));
+            lists.push(known.unwrap_or(different.len()));
+            if known.is_none() {
+                let n = names.len();
+                let names: IndexSet<_> = names.into_iter().collect();
+                ensure!(names.len() == n, "the names in 'var' must be unique");
+                different.push(names);
+            }
+        }
+        if different.len() == 1 {
+            let names: Vec<_> = different.into_iter().flatten().collect();
+            let vars = Self {
+                n_names: names.len(),
+                positions: vec![None],
+                lists,
+            };
+            return Ok((names, vars));
+        }
+        let names = different.iter().cloned().reduce(|a, b| match join {
+            JoinType::Inner => a.intersection(&b).cloned().collect(),
+            JoinType::Outer => a.union(&b).cloned().collect(),
+        });
+        let names = names.unwrap_or_default();
+        let positions = different.iter().map(|x| {
+            let is_same = x.iter().eq(&names);
+            (!is_same).then(|| names.iter().map(|name| x.get_index_of(name)).collect())
+        });
+        let vars = Self {
+            n_names: names.len(),
+            positions: positions.collect(),
+            lists,
+        };
+        Ok((names.into_iter().collect(), vars))
+    }
+
+    /// For each object, where it has the names. `None`: the same names in the same order.
+    fn positions(&self) -> impl Iterator<Item = Option<&[Option<usize>]>> {
+        self.lists.iter().map(|i| self.positions[*i].as_deref())
+    }
+
+    fn are_same(&self) -> bool {
+        self.positions.iter().all(Option::is_none)
+    }
 }
 
 /// Without names, rows and columns are numbered, like in Python.
@@ -87,28 +164,23 @@ fn var_names<A: AnnDataOp>(adata: &A) -> Result<DataFrameIndex> {
 fn concat_vars<A: AnnDataOp, O: AnnDataOp>(
     out: &O,
     adatas: &mitsein::NonEmpty<[A]>,
-    common_vars: &IndexSet<String>,
+    vars: &Vars,
 ) -> Result<()> {
-    let df_var = adatas
-        .iter1()
-        .map(|adata| {
+    let mut tables = adatas
+        .iter()
+        .zip(vars.positions())
+        .map(|(adata, positions)| {
             let var = adata.read_var()?;
-            let var_names = var_names(adata)?;
-            // Creating the series
-            let columns: Vec<_> = var
-                .columns()
-                .iter()
-                .map(|s| align_series(s, &var_names, common_vars))
-                .try_collect()?;
-            Ok(DataFrame::new(common_vars.len(), columns)?)
-        })
-        .reduce(|a, b| {
-            let mut a = a?;
-            merge_df(&mut a, &b?)?;
-            anyhow::Ok(a)
-        })?;
-    out.set_var(df_var)?;
-    Ok(())
+            let columns = var.columns().iter();
+            let columns = columns.map(|x| align_column(x, positions)).try_collect()?;
+            anyhow::Ok(DataFrame::new(vars.n_names, columns)?)
+        });
+    let first = tables.next().context("no objects")??;
+    let var = tables.try_fold(first, |mut a, b| {
+        merge_df(&mut a, &b?)?;
+        anyhow::Ok(a)
+    })?;
+    out.set_var(var)
 }
 
 fn concat_obs<A: AnnDataOp, O: AnnDataOp, S: ToString>(
@@ -232,7 +304,8 @@ fn cast_to_same(dfs: &mut [DataFrame], name: &str) -> Result<()> {
 fn concat_x<A: AnnDataOp, O: AnnDataOp>(
     out: &O,
     adatas: &mitsein::NonEmpty<[A]>,
-    common_vars: &IndexSet<String>,
+    vars: &Vars,
+    stack: impl Fn(Field<'_>) -> Result<bool>,
 ) -> Result<()> {
     if adatas
         .iter()
@@ -240,20 +313,26 @@ fn concat_x<A: AnnDataOp, O: AnnDataOp>(
         .process_results(|mut xs| xs.any(|x| x.is_none()))?
     {
         warn!("Some AnnData objects have no X matrix. The concatenated X matrix will be None.");
-    } else {
+    } else if !(vars.are_same() && stack(Field::X)?) {
         // the writer gets an iterator that stops at the first error, which is then returned
-        let xs = align_vars(adatas, common_vars, |adata| adata.x()?.read());
+        let xs = align_vars(adatas, vars, |adata| adata.x()?.read());
         itertools::process_results(xs, |iter| out.set_x_from_iter(iter))??;
     }
     Ok(())
 }
 
-fn concat_obsm<A: AnnDataOp, O: AnnDataOp>(out: &O, adatas: &mitsein::NonEmpty<[A]>) -> Result<()> {
+fn concat_obsm<A: AnnDataOp, O: AnnDataOp>(
+    out: &O,
+    adatas: &mitsein::NonEmpty<[A]>,
+    stack: impl Fn(Field<'_>) -> Result<bool>,
+) -> Result<()> {
     let obsm: Vec<_> = adatas.iter().map(|x| x.obsm()).try_collect()?;
     let common_keys = common_keys(adatas, |x| x.obsm()?.keys())?;
     for key in common_keys {
         let arrs = concat_axis_arrays(&obsm, &key)?;
-        itertools::process_results(arrs, |arrs| out.obsm()?.add_iter(&key, arrs))??;
+        if !stack(Field::Obsm(&key))? {
+            itertools::process_results(arrs, |arrs| out.obsm()?.add_iter(&key, arrs))??;
+        }
     }
     Ok(())
 }
@@ -279,7 +358,7 @@ fn concat_obsp<A: AnnDataOp, O: AnnDataOp>(out: &O, adatas: &mitsein::NonEmpty<[
                 "obsp[{key:?}] has shape {}, expected ({n_obs}, {n_obs})",
                 arr.shape()
             );
-            index_array(arr, &(0..n_obs).map(Some).collect::<Vec<_>>(), &cols)
+            align_columns(arr, Some(&cols))
         });
         itertools::process_results(blocks, |blocks| out.obsp()?.add_iter(&key, blocks))??;
     }
@@ -290,12 +369,15 @@ fn concat_obsp<A: AnnDataOp, O: AnnDataOp>(out: &O, adatas: &mitsein::NonEmpty<[
 fn concat_layers<A: AnnDataOp, O: AnnDataOp>(
     out: &O,
     adatas: &mitsein::NonEmpty<[A]>,
-    common_vars: &IndexSet<String>,
+    vars: &Vars,
+    stack: impl Fn(Field<'_>) -> Result<bool>,
 ) -> Result<()> {
     let common_keys = common_keys(adatas, |x| x.layers()?.keys())?;
     for key in common_keys {
-        let arrs = align_vars(adatas, common_vars, |adata| adata.layers()?.get_item(&key));
-        itertools::process_results(arrs, |arrs| out.layers()?.add_iter(&key, arrs))??;
+        if !(vars.are_same() && stack(Field::Layer(&key))?) {
+            let arrs = align_vars(adatas, vars, |adata| adata.layers()?.get_item(&key));
+            itertools::process_results(arrs, |arrs| out.layers()?.add_iter(&key, arrs))??;
+        }
     }
     Ok(())
 }
@@ -345,6 +427,9 @@ fn merge_df(this: &mut DataFrame, other: &DataFrame) -> Result<()> {
         let name = other_s.name();
         if let Some(i) = this.get_column_index(name) {
             let this_s = this.column(name)?;
+            if this_s.dtype() == other_s.dtype() && this_s.equals_missing(other_s) {
+                continue;
+            }
             let new_column = this_s
                 .as_materialized_series()
                 .iter()
@@ -387,166 +472,151 @@ fn merge_df(this: &mut DataFrame, other: &DataFrame) -> Result<()> {
     Ok(())
 }
 
-/// Reorganize a column to match the new row names, filling in missing values with `None`.
-fn align_series(
-    series: &Column,
-    row_names: &DataFrameIndex,
-    new_row_names: &IndexSet<String>,
-) -> Result<Column> {
-    let name = series.name();
-    let dtype = series.dtype();
-    let new_series = if let DataType::Categorical(_, _) = dtype {
-        let mut builder: CategoricalChunkedBuilder<Categorical32Type> =
-            CategoricalChunkedBuilder::new(name.clone(), dtype.clone());
-        for key in new_row_names {
-            let item = row_names
-                .get_index(key)
-                .map(|i| series.get(i))
-                .transpose()?;
-            if let Some(s) = item.as_ref().and_then(|x| x.get_str()) {
-                builder.append_str(s)?;
-            } else {
-                builder.append_null();
-            }
-        }
-        builder.finish().into_series()
-    } else {
-        let values: Result<Vec<_>> = new_row_names
-            .iter()
-            .map(|key| {
-                if let Some(i) = row_names.get_index(key) {
-                    Ok(series.get(i)?)
-                } else {
-                    Ok(AnyValue::Null)
-                }
-            })
-            .collect();
-        Series::from_any_values_and_dtype(name.clone(), &values?, dtype, false)?
+/// The values at `positions`, or missing ones. `None`: all of them.
+fn align_column(column: &Column, positions: Option<&[Option<usize>]>) -> Result<Column> {
+    let Some(positions) = positions else {
+        return Ok(column.clone());
     };
-    Ok(new_series.into())
+    let positions = positions
+        .iter()
+        .map(|x| x.map(IdxSize::try_from).transpose());
+    let positions: IdxCa = positions.process_results(|x| x.collect())?;
+    Ok(column.take(&positions)?)
 }
 
-fn index_array(
-    arr: ArrayData,
-    row_indices: &[Option<usize>],
-    col_indices: &[Option<usize>],
-) -> Result<ArrayData> {
-    macro_rules! fun_array {
-        ($variant:ident, $value:expr) => {
-            array_major_minor_index_default(
-                row_indices,
-                col_indices,
-                &$value
-                    .into_dimensionality()
-                    .context("concatenating X with more than 2 dimensions is not supported")?,
-            )
-            .into()
-        };
+/// The columns at `positions`, or zeros. `None`: all of them.
+fn align_columns(arr: ArrayData, positions: Option<&[Option<usize>]>) -> Result<ArrayData> {
+    let arr = match positions {
+        Some(positions) => {
+            let found = positions.iter().enumerate();
+            let found = found.filter_map(|(i, x)| Some((i, (*x)?)));
+            let (to, from): (Vec<usize>, Vec<usize>) = found.unzip();
+            let is_all = from.iter().copied().eq(0..arr.shape()[1]);
+            let arr = if is_all {
+                arr
+            } else {
+                arr.select_axis(1, SelectInfoElem::from(from))?
+            };
+            if to.len() == positions.len() {
+                arr
+            } else {
+                spread_columns(arr, &to, positions.len())?
+            }
+        }
+        None => arr,
+    };
+    macro_rules! sort {
+        ($variant:ident, $value:expr) => {{
+            let (n_rows, n_cols) = ($value.nrows(), $value.ncols());
+            let (indptr, mut indices, mut data) = $value.disassemble();
+            sort_rows(&indptr, &mut indices, &mut data);
+            CsrNonCanonical::from_csr_data(n_rows, n_cols, indptr, indices, data)?.into()
+        }};
     }
+    Ok(match arr {
+        ArrayData::CsrNonCanonical(x) => crate::macros::dyn_map!(x, DynCsrNonCanonical, sort),
+        x => x,
+    })
+}
 
-    let shape = (row_indices.len(), col_indices.len());
+/// Sort each row by column. Values for the same place stay in their order.
+fn sort_rows<N: Clone, T: SpIndex>(indptr: &[u64], indices: &mut [T], data: &mut [N]) {
+    let mut row = Vec::new();
+    for range in indptr.windows(2) {
+        let range = to_usize(range[0])..to_usize(range[1]);
+        let (indices, data) = (&mut indices[range.clone()], &mut data[range]);
+        if indices.is_sorted_by_key(|x| x.index()) {
+            continue;
+        }
+        row.extend(indices.iter().copied().zip(data.iter().cloned()));
+        row.sort_by_key(|(col, _)| col.index());
+        for ((i, x), new) in indices.iter_mut().zip(data).zip(row.drain(..)) {
+            (*i, *x) = new;
+        }
+    }
+}
+
+/// Move column `i` to `to[i]`, which ascends, of `n_cols` columns.
+fn spread_columns(arr: ArrayData, to: &[usize], n_cols: usize) -> Result<ArrayData> {
+    macro_rules! fun_array {
+        ($variant:ident, $value:expr) => {{
+            let source = $value.into_dimensionality::<Ix2>()?;
+            let mut out = Array2::default((source.nrows(), n_cols));
+            for (mut out, source) in out.rows_mut().into_iter().zip(source.rows()) {
+                for (x, i) in source.into_iter().zip(to) {
+                    out[*i] = x.clone();
+                }
+            }
+            out.into()
+        }};
+    }
     macro_rules! fun_csr {
         ($variant:ident, $value:expr) => {{
-            let indptr = $value.indptr();
-            let indptr = indptr.as_slice().context("invalid sparse matrix")?;
-            let source = (indptr, $value.indices(), $value.data());
-            let (indptr, indices, data) =
-                index_csr(row_indices, col_indices, source, $value.cols())?;
+            let shape = ($value.rows(), n_cols);
+            let (indptr, mut indices, data) = $value.into_raw_storage();
+            spread_indices(&mut indices, to)?;
             DynSparseMatrix::$variant(CsMatI::new(shape, indptr, indices, data))
         }};
     }
-
-    macro_rules! fun_unsorted {
-        ($variant:ident, $value:expr) => {{
-            let (indptr, indices, data) =
-                index_csr(row_indices, col_indices, $value.csr_data(), $value.ncols())?;
-            CsrNonCanonical::from_csr_data(shape.0, shape.1, indptr, indices, data)?.into()
-        }};
-    }
-
     macro_rules! fun_ind {
         ($variant:ident, $value:expr) => {
             DynIndSparseMatrix::$variant(crate::macros::dyn_map!($value, DynSparseMatrix, fun_csr))
                 .into()
         };
     }
-
+    macro_rules! fun_unsorted {
+        ($variant:ident, $value:expr) => {{
+            let n_rows = $value.nrows();
+            let (indptr, mut indices, data) = $value.disassemble();
+            spread_indices(&mut indices, to)?;
+            CsrNonCanonical::from_csr_data(n_rows, n_cols, indptr, indices, data)?.into()
+        }};
+    }
     Ok(match arr {
         ArrayData::Array(x) => crate::macros::dyn_map!(x, DynArray, fun_array),
         ArrayData::CsrMatrix(x) => crate::macros::dyn_index_map!(x, DynIndSparseMatrix, fun_ind),
         ArrayData::CsrNonCanonical(x) => {
             crate::macros::dyn_map!(x, DynCsrNonCanonical, fun_unsorted)
         }
-        x => bail!("concatenating X of type {} is not supported", x.data_type()),
+        x => bail!(
+            "concatenating arrays of type {} is not supported",
+            x.data_type()
+        ),
     })
 }
 
-fn index_csr<N: Clone, T: SpIndex>(
-    row_indices: &[Option<usize>],
-    col_indices: &[Option<usize>],
-    (matrix_indptr, matrix_indices, matrix_data): (&[u64], &[T], &[N]),
-    n_cols: usize,
-) -> Result<(Vec<u64>, Vec<T>, Vec<N>)> {
-    // Map each source column to its position(s) in the aligned output. Missing
-    // output columns have no source entry and therefore remain all-zero.
-    let mut col_mapping = vec![Vec::new(); n_cols];
-    for (output_col, source_col) in col_indices.iter().enumerate() {
-        if let Some(source_col) = source_col {
-            col_mapping[*source_col].push(output_col);
-        }
+fn spread_indices<T: SpIndex>(indices: &mut [T], to: &[usize]) -> Result<()> {
+    let to = to.iter().map(|x| T::try_from_usize(*x));
+    let to: Option<Vec<T>> = to.collect();
+    let to = to.context("too many columns for the index type")?;
+    for x in indices {
+        *x = to[x.index()];
     }
-
-    let mut output_indptr = Vec::with_capacity(row_indices.len() + 1);
-    let mut output_indices = Vec::new();
-    let mut output_data = Vec::new();
-    let mut row = Vec::new();
-    output_indptr.push(0);
-
-    for source_row in row_indices.iter().copied() {
-        if let Some(source_row) = source_row {
-            let start = to_usize(matrix_indptr[source_row]);
-            let end = to_usize(matrix_indptr[source_row + 1]);
-            row.clear();
-
-            for i in start..end {
-                for &output_col in &col_mapping[matrix_indices[i].index()] {
-                    row.push((output_col, matrix_data[i].clone()));
-                }
-            }
-
-            // Variable orders may differ between inputs, so restore canonical
-            // CSR ordering after remapping the column indices.
-            row.sort_by_key(|(col, _)| *col);
-            for (col, value) in row.drain(..) {
-                let col = T::try_from_usize(col).context("too many columns for the index type")?;
-                output_indices.push(col);
-                output_data.push(value);
-            }
-        }
-        output_indptr.push(output_indices.len() as u64);
-    }
-
-    Ok((output_indptr, output_indices, output_data))
+    Ok(())
 }
 
-/// Reads one array per object with `get` and aligns its columns to `common_vars`.
+/// Reads one array per object with `get` and gives it the columns of `vars`.
 fn align_vars<'a, A: AnnDataOp>(
     adatas: &'a [A],
-    common_vars: &'a IndexSet<String>,
+    vars: &'a Vars,
     get: impl Fn(&A) -> Result<Option<ArrayData>> + 'a,
 ) -> impl Iterator<Item = Result<ArrayData>> + 'a {
-    adatas.iter().map(move |adata| {
-        let var_names = var_names(adata)?;
-        let arr = get(adata)?.context("array disappeared during concatenation")?;
-        index_array(
-            arr,
-            &(0..adata.n_obs()?).map(Some).collect::<Vec<_>>(),
-            &common_vars
-                .iter()
-                .map(|x| var_names.get_index(x))
-                .collect::<Vec<_>>(),
-        )
-    })
+    adatas
+        .iter()
+        .zip(vars.positions())
+        .map(move |(adata, positions)| {
+            let arr = get(adata)?.context("array disappeared during concatenation")?;
+            ensure!(
+                arr.shape().ndim() == 2,
+                "concatenating X with more than 2 dimensions is not supported"
+            );
+            ensure!(
+                !matches!(arr, ArrayData::CscMatrix(_) | ArrayData::DataFrame(_)),
+                "concatenating X of type {} is not supported",
+                arr.data_type()
+            );
+            align_columns(arr, positions)
+        })
 }
 
 /// Checks that all arrays under `key` agree on every axis but the first,
